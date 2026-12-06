@@ -221,14 +221,20 @@ async def put_health_config(acc: str, cfg: HealthCfg):
         vals["steps"] = [s for s in vals["steps"] if s in ("me", "support", "groups_feed")] or ["me"]
     if "interval_minutes" in vals and vals["interval_minutes"] < 30:
         raise HTTPException(400, "interval tối thiểu 30 phút")
+
+    # Bug fix: chỉ dời lịch khi giá trị interval THỰC SỰ thay đổi.
+    # Dashboard luôn gửi interval_minutes mỗi lần bấm Lưu → trước đây sửa mỗi
+    # profile_url cũng làm next_check_at bị dời thành now + interval.
+    old_interval = config.health_config(acc).get("interval_minutes")
+    interval_changed = "interval_minutes" in vals and vals["interval_minutes"] != old_interval
+
     config.update_account(acc, vals)
 
-    # Bug fix: đổi chu kỳ → áp dụng ngay, không đợi lần check đã hẹn trước đó
-    if "interval_minutes" in vals:
+    if interval_changed:
         new_next = datetime.now() + timedelta(minutes=vals["interval_minutes"])
         db.update_acc(acc, next_check_at=db.ts(new_next))
 
-    # Bug fix: bật lại health check mà chưa có lịch → đặt lịch luôn
+    # Bật lại health check mà chưa có lịch → đặt lịch luôn
     if vals.get("enabled") is True:
         st = db.get_acc(acc)
         if not st["next_check_at"]:
@@ -303,28 +309,51 @@ async def open_data_dir():
 @app.post("/api/system/export")
 async def export_data():
     """Zip toàn bộ AppData\\FBCommentTool ra Desktop.
-    Bug fix: tạm đóng browser các acc ĐANG RẢNH để Windows release lock trên file session/profile
-    (nếu không, backup có thể thiếu cookies). Acc đang bận (job đang chạy) được bỏ qua + cảnh báo,
-    vì đóng giữa chừng sẽ làm job uncertain. Sau khi nén xong, mở lại browser các acc đã tạm đóng."""
+
+    Giữ page_lock của từng acc trong suốt lúc nén để worker không mở lại browser
+    (Windows giữ lock file session/cookie khi browser mở → backup thiếu dữ liệu).
+    Acc đang bận (không acquire được lock trong 1s) bị bỏ qua + cảnh báo trên dashboard.
+    Sau khi nén, mở lại browser các acc đã tạm đóng rồi release lock.
+    """
     desktop = os.path.join(os.path.expanduser("~"), "Desktop")
     os.makedirs(desktop, exist_ok=True)
     out = os.path.join(desktop, f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
 
     running = [acc for acc in config.accounts() if browser.is_running(acc)]
-    busy = [a for a in running if (mgr.rt.get(a) and mgr.rt[a].page_lock.locked())]
-    idle = [a for a in running if a not in busy]
 
-    closed = []
-    for acc in idle:
+    held_locks: list[str] = []
+    busy_skipped: list[str] = []
+    closed: list[str] = []
+    skipped = 0
+
+    # Acquire lock từng acc (timeout ngắn). Giữ lock đến hết hàm.
+    for acc in running:
+        rt = mgr.rt.get(acc)
+        if not rt:
+            continue
+        try:
+            await asyncio.wait_for(rt.page_lock.acquire(), timeout=1.0)
+            held_locks.append(acc)
+        except asyncio.TimeoutError:
+            busy_skipped.append(acc)
+
+    # Đóng browser các acc đã acquire lock
+    for acc in list(held_locks):
         try:
             await browser.stop_account(acc)
             closed.append(acc)
         except Exception as e:
             ev.warn("system", f"không đóng được browser {acc} để export: {e}", account=acc)
+            # Đóng fail → release lock ngay, không giữ
+            try:
+                mgr.rt[acc].page_lock.release()
+            except Exception:
+                pass
+            held_locks.remove(acc)
 
     try:
         def do_zip():
-            skipped = 0
+            n = 0
             with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
                 for root, _dirs, files in os.walk(config.DATA_DIR):
                     for f in files:
@@ -332,28 +361,33 @@ async def export_data():
                         try:
                             z.write(p, os.path.relpath(p, config.DATA_DIR))
                         except (PermissionError, OSError):
-                            skipped += 1
-            return skipped
+                            n += 1
+            return n
         skipped = await asyncio.to_thread(do_zip)
     finally:
-        # Mở lại browser cho acc đã tạm đóng (nếu acc không bị disable)
-        for acc in closed:
+        # Mở lại browser (nếu acc không bị disable) rồi release lock
+        for acc in held_locks:
             try:
                 st = db.get_acc(acc)
                 if not st["disabled"] and browser.profile_exists(acc):
                     await browser.start_account(acc)
             except Exception as e:
                 ev.warn("system", f"không mở lại được browser {acc} sau export: {e}", account=acc)
+            finally:
+                try:
+                    mgr.rt[acc].page_lock.release()
+                except Exception:
+                    pass
 
     msg = f"Export data → {out}"
     if closed:
         msg += f" (tạm đóng {len(closed)} browser)"
-    if busy:
-        msg += f" — BỎ QUA {len(busy)} acc đang bận ({', '.join(busy)}): session của các acc này có thể không đầy đủ trong backup"
+    if busy_skipped:
+        msg += f" — BỎ QUA {len(busy_skipped)} acc đang bận ({', '.join(busy_skipped)}): session của các acc này có thể không đầy đủ"
     if skipped:
         msg += f" — bỏ qua {skipped} file bị khóa"
     ev.info("system", msg)
-    return {"path": out, "skipped": skipped, "browser_closed": len(closed), "busy_skipped": busy}
+    return {"path": out, "skipped": skipped, "browser_closed": len(closed), "busy_skipped": busy_skipped}
 
 
 @app.post("/api/system/quit")

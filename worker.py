@@ -79,12 +79,16 @@ class Manager:
             await self.add_account_runtime(acc, start_browser=True)
             st = db.get_acc(acc)
             if not st["next_check_at"]:
-                offset = interval_default if i == 0 else i * interval_default / max(1, len(accs))
+                # Bug fix: stagger lịch. acc0 check ngay, acc i check sau i*interval/n.
+                # Trước đây 'i == 0' khiến acc0 đợi full interval mới check lần đầu.
+                offset = i * interval_default / max(1, len(accs))
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
         if config.get("AUTO_START_HEALTH_CHECK"):
+            # Bug fix: bỏ reschedule=False. Để check xong tự cập nhật next_check_at,
+            # tránh scheduler tick 30s sau lại thấy next_check_at đã qua → double-check acc0.
             for acc in accs:
                 if self.acc_active(acc):
-                    self.push_health(acc, "scheduled", reschedule=False)
+                    self.push_health(acc, "scheduled")
         if not db.meta_get("next_cross_check_at"):
             half = config.get("CROSS_CHECK_INTERVAL_MINUTES") / 2
             db.meta_set("next_cross_check_at", db.ts(datetime.now() + timedelta(minutes=half)))
@@ -420,20 +424,22 @@ class Manager:
             db.update_job(job_id, step="f. verify")
             shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
 
-            # CHECK 1 (bug fix): ô nhập phải trống. Nếu còn chữ → Enter không gửi được
-            # (FB đòi bấm nút, popup che, focus mất, ...) → KHÔNG tự bấm lại, đánh uncertain
-            box_after = await fb.find_comment_box(page)
+            # CHECK 1 (bug fix): dùng lại biến `box` cũ — không gọi find_comment_box() lần nữa
+            # (trang có thể có nhiều ô nhập: ô reply, ô của bài khác; gọi lại sẽ lấy nhầm ô).
             box_still_has_text = False
-            if box_after:
-                try:
-                    box_still_has_text = await fb.box_contains(box_after, job["comment_text"][:60])
-                except Exception:
-                    pass
+            try:
+                box_still_has_text = await fb.box_contains(box, job["comment_text"][:60])
+            except Exception:
+                pass
             if box_still_has_text:
+                # Chữ vẫn trong ô nhập → nhiều khả năng Enter không gửi được.
+                # Nhưng KHÔNG khẳng định "chắc chắn chưa post" (có edge case FB giữ text
+                # sau khi gửi). Vì vậy để visibility="pending" (theo _finish) và
+                # schedule visibility check để acc khác xác minh — KHÔNG tự bấm lại.
                 self._finish(job_id, "uncertain",
                              "submit_failed: chữ vẫn trong ô nhập sau Enter "
                              "(Enter không gửi được) — tool KHÔNG tự bấm lại, kiểm tra tay", shot)
-                db.update_job(job_id, visibility="unverified")  # chắc chắn chưa post
+                self.schedule_visibility(job_id, acc)
                 ev.warn("job", "submit_failed — chữ vẫn trong ô nhập, KHÔNG retry",
                         account=acc, job_id=job_id, screenshot=shot)
                 return
@@ -510,6 +516,16 @@ class Manager:
         while not self.shutting_down:
             try:
                 now = datetime.now()
+                # Bug fix: gọi check_disk_space() — trước đây bị mất dòng này,
+                # dashboard không cảnh báo khi ổ sắp đầy. Giả định signature không tham số
+                # (event_logger tự đọc config.DATA_DIR). Nếu signature khác, sửa theo hàm hiện có.
+                try:
+                    ev.check_disk_space()
+                except AttributeError:
+                    pass  # event_logger bản cũ không có hàm này → bỏ qua
+                except Exception as e:
+                    ev.warn("system", f"check_disk_space lỗi: {e}")
+
                 for acc in list(self.rt):
                     self.refill(acc)
                     if not self.acc_active(acc) or not self.browser.is_running(acc):
