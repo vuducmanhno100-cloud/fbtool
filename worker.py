@@ -84,10 +84,14 @@ class Manager:
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
 
         if config.get("AUTO_START_HEALTH_CHECK"):
-            # Bug fix: chỉ push check khởi động cho acc ĐÃ TỚI HẠN (hoặc chưa có lịch).
-            # Acc chưa tới hạn phải giữ nguyên next_check_at lệch giờ đã stagger.
-            # Trước đây push tất cả khiến check xong mọi acc đều update
-            # next_check_at = now + interval → mất stagger, 3 acc check cùng giờ mỗi ngày.
+            # Mục 15.7: mọi acc phải có kết quả check ngay sau khi mở tool.
+            # - Acc đã tới hạn (hoặc chưa có lịch): check bình thường → health_checker
+            #   tự dời next_check_at = now + interval (reschedule=True).
+            # - Acc CHƯA tới hạn: vẫn check để có status trên dashboard, nhưng
+            #   reschedule=False để GIỮ NGUYÊN next_check_at (preserve stagger).
+            #   Lưu ý: reschedule=False chỉ có tác dụng ở nhánh healthy của health_checker
+            #   (nhánh logged_out/checkpoint/restricted luôn update next_check_at —
+            #   chấp nhận được vì acc đã có vấn đề thì lịch stagger không còn quan trọng).
             now = datetime.now()
             for acc in accs:
                 if not self.acc_active(acc):
@@ -95,6 +99,8 @@ class Manager:
                 nxt = db.parse(db.get_acc(acc)["next_check_at"])
                 if not nxt or now >= nxt:
                     self.push_health(acc, "scheduled")
+                else:
+                    self.push_health(acc, "startup", reschedule=False)
 
         if not db.meta_get("next_cross_check_at"):
             half = config.get("CROSS_CHECK_INTERVAL_MINUTES") / 2
@@ -288,9 +294,7 @@ class Manager:
         rt = self.rt.get(acc)
         if not rt:
             raise RuntimeError("acc chưa có runtime")
-        # Bug fix: acquire page_lock khi mở lại browser — tránh race với export
-        # (nếu export đang giữ lock để nén, enable_account phải đợi, không mở browser
-        #  giữa lúc nén làm file session bị khóa lại).
+        # Acquire page_lock khi mở lại browser — tránh race với export
         async with rt.page_lock:
             db.update_acc(acc, disabled=0)
             await self.browser.start_account(acc)
@@ -446,9 +450,8 @@ class Manager:
                 pass
             if box_still_has_text:
                 # Chữ vẫn trong ô nhập → nhiều khả năng Enter không gửi được.
-                # KHÔNG khẳng định chắc chắn chưa post (có edge case FB giữ text sau khi gửi).
-                # Đánh uncertain + schedule visibility check để acc khác xác minh (bug fix:
-                # run_visibility giờ nhận cả uncertain, trước đây check không chạy).
+                # KHÔNG khẳng định chắc chắn chưa post. Đánh uncertain + schedule
+                # visibility check để acc khác xác minh.
                 self._finish(job_id, "uncertain",
                              "submit_failed: chữ vẫn trong ô nhập sau Enter "
                              "(Enter không gửi được) — tool KHÔNG tự bấm lại, kiểm tra tay", shot)
@@ -457,7 +460,7 @@ class Manager:
                         account=acc, job_id=job_id, screenshot=shot)
                 return
 
-            # CHECK 2: tìm comment trong feed (đã bỏ qua contenteditable trong _FIND_JS)
+            # CHECK 2: tìm comment trong feed
             found = await fb.find_comment_text(page, job["comment_text"], scrolls=3)
             if not found["found"]:
                 await asyncio.sleep(5)
@@ -477,7 +480,10 @@ class Manager:
             else:
                 self._finish(job_id, "uncertain", "post_uncertain: đã submit nhưng chưa thấy comment "
                              "(có thể đang chờ duyệt) — KHÔNG tự gửi lại", shot)
-                ev.warn("job", "post_uncertain — kiểm tra tay trên dashboard",
+                # Fix 3: schedule visibility check để acc khác xác minh
+                # (nếu acc khác thấy comment → job tự chuyển done, không cần user check tay)
+                self.schedule_visibility(job_id, acc)
+                ev.warn("job", "post_uncertain — đã queue visibility check, chờ acc khác xác minh",
                         account=acc, job_id=job_id, screenshot=shot)
         except TaskCancelled as tc:
             if tc.reason == "shutdown":

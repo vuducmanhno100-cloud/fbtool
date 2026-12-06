@@ -34,9 +34,8 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
 
 async def run_visibility(mgr, checker, task):
     job = db.get_job(task["job_id"])
-    # Bug fix: nhận cả job uncertain — trước đây chỉ nhận done nên schedule_visibility()
-    # sau submit_failed không có tác dụng (job đang uncertain → return ngay → visibility
-    # kẹt pending mãi, không bao giờ được acc khác xác minh).
+    # Nhận cả job uncertain — để schedule_visibility() sau submit_failed / post_uncertain
+    # có tác dụng (acc khác xác minh giúp).
     if not job or job["status"] not in ("done", "uncertain"):
         return
     is_uncertain = job["status"] == "uncertain"
@@ -63,8 +62,7 @@ async def run_visibility(mgr, checker, task):
 
     old = job["visibility"]
 
-    # Nếu job đang uncertain mà acc khác THẤY comment → chắc chắn đã post → nâng lên done.
-    # Ngược lại (hidden/unverified) thì giữ uncertain, chỉ cập nhật visibility làm evidence.
+    # uncertain + acc khác THẤY comment → chắc chắn đã post → nâng lên done.
     if is_uncertain and result == "visible":
         db.update_job(job["id"], status="done", visibility="visible",
                       visibility_checked_by=checker,
@@ -76,10 +74,22 @@ async def run_visibility(mgr, checker, task):
 
     db.update_job(job["id"], visibility=result, visibility_checked_by=checker)
     label = "re-check " if recheck else ""
+
+    # Fix 2: phân biệt "hidden" khi job đang uncertain (nhiều khả năng CHƯA đăng)
+    # với "hidden" khi job đã done (đúng nghĩa ghosting). Trước đây ghi log error
+    # "ghosting_detected" cho cả hai khiến user tưởng acc bị Facebook ẩn comment,
+    # trong khi thực tế comment có thể chưa hề được post (Enter không gửi được,
+    # hoặc comment đang chờ duyệt).
     if result == "hidden":
-        extra = " (job uncertain — có thể ghosting)" if is_uncertain else ""
-        ev.error("visibility", f"ghosting_detected: {label}acc {checker} không thấy comment{extra}",
-                 account=job["account"], job_id=job["id"], screenshot=shot)
+        if is_uncertain:
+            ev.warn("visibility",
+                    f"{label}comment không thấy bởi {checker} — job uncertain, "
+                    f"nhiều khả năng CHƯA đăng (không phải ghosting) · xem screenshot + tự kiểm tra",
+                    account=job["account"], job_id=job["id"], screenshot=shot)
+        else:
+            ev.error("visibility",
+                     f"ghosting_detected: {label}acc {checker} không thấy comment",
+                     account=job["account"], job_id=job["id"], screenshot=shot)
     else:
         msg = f"{label}visibility = visible (checked by {checker})"
         if recheck and old == "hidden":
