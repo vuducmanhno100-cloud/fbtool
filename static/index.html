@@ -243,17 +243,26 @@ function appendEvents(rows) {
   if (atBottom) log.scrollTop = log.scrollHeight;
 }
 async function pollEvents() {
+  // Lần đầu lấy recent events (bao gồm event khởi động tool)
   try { appendEvents(await api('GET', '/api/events?since=0')); } catch {}
   while (true) {
     try {
-      const rows = await api('GET', `/api/events?since=${lastEventId}`);
-      if (rows.length) { appendEvents(rows); refresh(); }
+      if (lastEventId === 0) {
+        // Bug fix: chưa có event nào — chờ 2s trước khi hỏi lại để tránh spam server
+        await new Promise(r => setTimeout(r, 2000));
+        const rows = await api('GET', '/api/events?since=0');
+        if (rows.length) { appendEvents(rows); refresh(); }
+      } else {
+        // Long-poll bình thường: server giữ request tới 25s nếu không có event mới
+        const rows = await api('GET', `/api/events?since=${lastEventId}`);
+        if (rows.length) { appendEvents(rows); refresh(); }
+      }
     } catch { await new Promise(r => setTimeout(r, 3000)); }
   }
 }
 
 // ---------------------------------------------------------------- system
-async function exportData() { try { const r = await api('POST', '/api/system/export'); toast('Đã export: ' + r.path); } catch (e) { toast(e.message); } }
+async function exportData() { try { const r = await api('POST', '/api/system/export'); toast('Đã export: ' + r.path + (r.busy_skipped?.length ? `\n⚠ ${r.busy_skipped.length} acc đang bận bị bỏ qua` : '')); } catch (e) { toast(e.message); } }
 async function quitApp() { if (confirm('Tắt tool? Task đang chạy sẽ được chạy nốt (tối đa 90 giây).')) { await api('POST', '/api/system/quit').catch(() => {}); toast('Đang tắt...'); } }
 
 let refreshing = false;

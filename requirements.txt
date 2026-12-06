@@ -1,5 +1,5 @@
 fastapi>=0.110
-uvicorn>=0.29
+uvicorn>=0.32.0
 camoufox[geoip]>=0.4.11
 pystray>=0.19
 pillow>=10.0

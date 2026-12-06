@@ -9,7 +9,7 @@ import threading
 import webbrowser
 import zipfile
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
@@ -129,7 +129,6 @@ async def mark_done(job_id: int):
 
 @app.post("/api/jobs/{job_id}/resend")
 async def resend(job_id: int, confirm: bool = False):
-    """Gửi lại job failed/uncertain → tạo job mới. uncertain bắt buộc confirm."""
     check_running()
     j = db.get_job(job_id)
     if not j or j["status"] not in ("failed", "uncertain", "cancelled"):
@@ -223,6 +222,20 @@ async def put_health_config(acc: str, cfg: HealthCfg):
     if "interval_minutes" in vals and vals["interval_minutes"] < 30:
         raise HTTPException(400, "interval tối thiểu 30 phút")
     config.update_account(acc, vals)
+
+    # Bug fix: đổi chu kỳ → áp dụng ngay, không đợi lần check đã hẹn trước đó
+    if "interval_minutes" in vals:
+        new_next = datetime.now() + timedelta(minutes=vals["interval_minutes"])
+        db.update_acc(acc, next_check_at=db.ts(new_next))
+
+    # Bug fix: bật lại health check mà chưa có lịch → đặt lịch luôn
+    if vals.get("enabled") is True:
+        st = db.get_acc(acc)
+        if not st["next_check_at"]:
+            hc = config.health_config(acc)
+            new_next = datetime.now() + timedelta(minutes=hc["interval_minutes"])
+            db.update_acc(acc, next_check_at=db.ts(new_next))
+
     ev.info("account", f"cập nhật cấu hình: {vals}", account=acc)
     return acc_view(acc)
 
@@ -289,26 +302,58 @@ async def open_data_dir():
 
 @app.post("/api/system/export")
 async def export_data():
-    """Zip toàn bộ AppData\\FBCommentTool ra Desktop (bỏ qua file đang bị khóa)."""
+    """Zip toàn bộ AppData\\FBCommentTool ra Desktop.
+    Bug fix: tạm đóng browser các acc ĐANG RẢNH để Windows release lock trên file session/profile
+    (nếu không, backup có thể thiếu cookies). Acc đang bận (job đang chạy) được bỏ qua + cảnh báo,
+    vì đóng giữa chừng sẽ làm job uncertain. Sau khi nén xong, mở lại browser các acc đã tạm đóng."""
     desktop = os.path.join(os.path.expanduser("~"), "Desktop")
     os.makedirs(desktop, exist_ok=True)
     out = os.path.join(desktop, f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
 
-    def do_zip():
-        skipped = 0
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            for root, _dirs, files in os.walk(config.DATA_DIR):
-                for f in files:
-                    p = os.path.join(root, f)
-                    try:
-                        z.write(p, os.path.relpath(p, config.DATA_DIR))
-                    except (PermissionError, OSError):
-                        skipped += 1
-        return skipped
+    running = [acc for acc in config.accounts() if browser.is_running(acc)]
+    busy = [a for a in running if (mgr.rt.get(a) and mgr.rt[a].page_lock.locked())]
+    idle = [a for a in running if a not in busy]
 
-    skipped = await asyncio.to_thread(do_zip)
-    ev.info("system", f"Export data → {out}" + (f" (bỏ qua {skipped} file đang khóa)" if skipped else ""))
-    return {"path": out, "skipped": skipped}
+    closed = []
+    for acc in idle:
+        try:
+            await browser.stop_account(acc)
+            closed.append(acc)
+        except Exception as e:
+            ev.warn("system", f"không đóng được browser {acc} để export: {e}", account=acc)
+
+    try:
+        def do_zip():
+            skipped = 0
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                for root, _dirs, files in os.walk(config.DATA_DIR):
+                    for f in files:
+                        p = os.path.join(root, f)
+                        try:
+                            z.write(p, os.path.relpath(p, config.DATA_DIR))
+                        except (PermissionError, OSError):
+                            skipped += 1
+            return skipped
+        skipped = await asyncio.to_thread(do_zip)
+    finally:
+        # Mở lại browser cho acc đã tạm đóng (nếu acc không bị disable)
+        for acc in closed:
+            try:
+                st = db.get_acc(acc)
+                if not st["disabled"] and browser.profile_exists(acc):
+                    await browser.start_account(acc)
+            except Exception as e:
+                ev.warn("system", f"không mở lại được browser {acc} sau export: {e}", account=acc)
+
+    msg = f"Export data → {out}"
+    if closed:
+        msg += f" (tạm đóng {len(closed)} browser)"
+    if busy:
+        msg += f" — BỎ QUA {len(busy)} acc đang bận ({', '.join(busy)}): session của các acc này có thể không đầy đủ trong backup"
+    if skipped:
+        msg += f" — bỏ qua {skipped} file bị khóa"
+    ev.info("system", msg)
+    return {"path": out, "skipped": skipped, "browser_closed": len(closed), "busy_skipped": busy}
 
 
 @app.post("/api/system/quit")
@@ -343,7 +388,6 @@ def open_folder(path):
 
 
 def request_exit():
-    """Quit từ tray / API / signal → uvicorn thoát → lifespan chạy graceful shutdown (15.3)."""
     if server:
         server.should_exit = True
 

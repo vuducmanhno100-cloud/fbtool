@@ -38,10 +38,10 @@ class AccountRuntime:
     comment_queue: asyncio.Queue
     bg_queue: asyncio.Queue
     page_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    in_queue: set = field(default_factory=set)       # job_id đang nằm trong comment_queue
-    bg_waiting: bool = False                         # bg task đang chờ lock → comment nhường
-    pending_health: bool = False                     # đã có health_check chờ trong bg_queue
-    current: JobCtx | None = None                    # comment job đang chạy
+    in_queue: set = field(default_factory=set)
+    bg_waiting: bool = False
+    pending_health: bool = False
+    current: JobCtx | None = None
     tasks: list = field(default_factory=list)
 
 
@@ -74,24 +74,19 @@ class Manager:
         self._loop = asyncio.get_running_loop()
         self._recover()
         accs = config.accounts()
+        interval_default = config.get("HEALTH_CHECK_DEFAULT")["interval_minutes"]
         for i, acc in enumerate(accs):
             await self.add_account_runtime(acc, start_browser=True)
             st = db.get_acc(acc)
-            # Stagger lịch (mục 13): next_check_at = now + i * (interval / số_account)
             if not st["next_check_at"]:
-                interval = config.health_config(acc)["interval_minutes"]
-                offset = i * interval / max(1, len(accs))
+                offset = interval_default if i == 0 else i * interval_default / max(1, len(accs))
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
         if config.get("AUTO_START_HEALTH_CHECK"):
-            now = datetime.now()
             for acc in accs:
                 if self.acc_active(acc):
-                    # acc đã đến hạn (vd acc0, offset 0) → check này tính là lần định kỳ, dời lịch;
-                    # acc chưa đến hạn → check khởi động, giữ nguyên lịch lệch
-                    nxt = db.parse(db.get_acc(acc)["next_check_at"])
-                    self.push_health(acc, "scheduled", reschedule=not nxt or nxt <= now)
+                    self.push_health(acc, "scheduled", reschedule=False)
         if not db.meta_get("next_cross_check_at"):
-            half = config.get("CROSS_CHECK_INTERVAL_MINUTES") / 2  # lệch giờ so với health check
+            half = config.get("CROSS_CHECK_INTERVAL_MINUTES") / 2
             db.meta_set("next_cross_check_at", db.ts(datetime.now() + timedelta(minutes=half)))
         self._scheduler_task = asyncio.create_task(self._scheduler())
 
@@ -99,7 +94,6 @@ class Manager:
         failed, uncertain, queued = db.recover_jobs()
         for acc in config.accounts():
             st = db.get_acc(acc)
-            # Lúc khởi động acc chưa bị chặn → unknown (15.7); acc đã chốt chặn giữ nguyên
             if st["status"] not in config.get("BLOCK_JOB_STATUSES") or st["status"] == "no_profile":
                 db.update_acc(acc, status="unknown", consecutive_flags=st["consecutive_flags"] or 0)
         if failed or uncertain or queued:
@@ -138,7 +132,6 @@ class Manager:
         await self.browser.stop_account(acc)
 
     async def shutdown(self):
-        """15.3 — graceful shutdown."""
         if self.shutting_down:
             return
         self.shutting_down = True
@@ -148,7 +141,7 @@ class Manager:
         for rt in self.rt.values():
             if rt.current and not rt.current.submitted:
                 rt.current.cancel_reason = "shutdown"
-        # chờ mọi task đang giữ lock xong
+
         async def wait_all():
             for rt in self.rt.values():
                 async with rt.page_lock:
@@ -172,7 +165,6 @@ class Manager:
         return bool(st["disabled"]) or st["status"] in config.get("BLOCK_JOB_STATUSES")
 
     def refill(self, acc):
-        """Nạp job queued từ DB vào comment_queue khi có chỗ (15.5, 15.1)."""
         rt = self.rt.get(acc)
         if not rt or self.shutting_down:
             return
@@ -195,9 +187,8 @@ class Manager:
         rt = self.rt.get(acc)
         if not rt:
             return False
-        if task["type"] == "health":
-            if rt.pending_health:
-                return True  # đã có health_check chờ → không đẩy thêm
+        if task["type"] == "health" and rt.pending_health:
+            return True
         try:
             rt.bg_queue.put_nowait(task)
             if task["type"] == "health":
@@ -216,7 +207,6 @@ class Manager:
         cands = [a for a in self.rt if a != poster and self.acc_active(a)
                  and db.get_acc_status(a) == "healthy"]
         cands += [a for a in self.rt if a != poster and self.acc_active(a) and a not in cands]
-        # ưu tiên acc rảnh (bg_queue ngắn)
         return sorted(cands, key=lambda a: self.rt[a].bg_queue.qsize())
 
     def schedule_visibility(self, job_id, poster, recheck=False, delay=0):
@@ -252,7 +242,6 @@ class Manager:
         if not rt:
             return
         rt.in_queue.clear()
-        # Bỏ task nền; visibility chuyển acc khác
         while not rt.bg_queue.empty():
             t = rt.bg_queue.get_nowait()
             if t["type"] == "visibility":
@@ -275,15 +264,14 @@ class Manager:
                 finally:
                     rt.page_lock.release()
             except asyncio.TimeoutError:
-                await self.browser.stop_account(acc)  # force close; recovery xử lý job dở
+                await self.browser.stop_account(acc)
 
         if rt.page_lock.locked():
-            asyncio.create_task(close_when_free())  # đang trong task giữ lock → đóng sau
+            asyncio.create_task(close_when_free())
         else:
             await self.browser.stop_account(acc)
 
     async def enable_account(self, acc):
-        """[Bật lại] — mở browser, check ngay; healthy thì vào lại lịch."""
         if not self.browser.profile_exists(acc):
             raise ProfileMissing("chưa có profile, dùng [Fix] để đăng nhập")
         db.update_acc(acc, disabled=0)
@@ -300,14 +288,14 @@ class Manager:
             try:
                 job = db.get_job(job_id)
                 if not job or job["status"] != "queued":
-                    continue  # cancelled / đã xử lý
+                    continue
                 if job["not_before"] and db.parse(job["not_before"]) > datetime.now():
-                    continue  # retry chưa tới giờ — refill sẽ nạp lại
+                    continue
                 if self.is_blocked(acc):
                     db.cancel_job(job_id, "account_blocked")
                     continue
                 while rt.bg_waiting and not self.shutting_down:
-                    await asyncio.sleep(0.5)  # nhường bg task (health check ưu tiên)
+                    await asyncio.sleep(0.5)
                 if self.shutting_down:
                     break
                 ran = False
@@ -319,7 +307,7 @@ class Manager:
                         ran = True
                         await self._run_comment_job(acc, job_id)
                 if ran:
-                    await asyncio.sleep(config.get("MIN_DELAY_BETWEEN_JOBS"))  # NGOÀI lock
+                    await asyncio.sleep(config.get("MIN_DELAY_BETWEEN_JOBS"))
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -328,7 +316,7 @@ class Manager:
                 self.refill(acc)
 
     async def _bg_worker(self, acc):
-        import health_checker, visibility_checker  # tránh import vòng
+        import health_checker, visibility_checker
         rt = self.rt[acc]
         while not self.shutting_down:
             task = await rt.bg_queue.get()
@@ -357,7 +345,6 @@ class Manager:
                 rt.bg_waiting = False
 
     async def ensure_fresh_health(self, acc):
-        """Pre-job health check (15.7, 16.2). Gọi khi đang giữ page_lock."""
         import health_checker
         st = db.get_acc(acc)
         hc = config.health_config(acc)
@@ -368,7 +355,6 @@ class Manager:
 
     # ------------------------------------------------------------ comment job (mục 9, 12, 14)
     async def _step_pause_plain(self):
-        """Delay giữa các bước của health/visibility check."""
         await asyncio.sleep(config.get("STEP_DELAY_SECONDS"))
 
     async def _step_pause(self, ctx: JobCtx, step_name: str):
@@ -433,9 +419,28 @@ class Manager:
             # f. verify
             db.update_job(job_id, step="f. verify")
             shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
+
+            # CHECK 1 (bug fix): ô nhập phải trống. Nếu còn chữ → Enter không gửi được
+            # (FB đòi bấm nút, popup che, focus mất, ...) → KHÔNG tự bấm lại, đánh uncertain
+            box_after = await fb.find_comment_box(page)
+            box_still_has_text = False
+            if box_after:
+                try:
+                    box_still_has_text = await fb.box_contains(box_after, job["comment_text"][:60])
+                except Exception:
+                    pass
+            if box_still_has_text:
+                self._finish(job_id, "uncertain",
+                             "submit_failed: chữ vẫn trong ô nhập sau Enter "
+                             "(Enter không gửi được) — tool KHÔNG tự bấm lại, kiểm tra tay", shot)
+                db.update_job(job_id, visibility="unverified")  # chắc chắn chưa post
+                ev.warn("job", "submit_failed — chữ vẫn trong ô nhập, KHÔNG retry",
+                        account=acc, job_id=job_id, screenshot=shot)
+                return
+
+            # CHECK 2 (bug fix): tìm comment trong feed (đã bỏ qua contenteditable trong _FIND_JS)
             found = await fb.find_comment_text(page, job["comment_text"], scrolls=3)
             if not found["found"]:
-                # verify kỹ hơn: reload, đổi sort, tìm lại (không submit lại)
                 await asyncio.sleep(5)
                 await page.reload(wait_until="domcontentloaded")
                 await asyncio.sleep(config.get("STEP_DELAY_SECONDS"))
@@ -453,7 +458,8 @@ class Manager:
             else:
                 self._finish(job_id, "uncertain", "post_uncertain: đã submit nhưng chưa thấy comment "
                              "(có thể đang chờ duyệt) — KHÔNG tự gửi lại", shot)
-                ev.warn("job", "post_uncertain — kiểm tra tay trên dashboard", account=acc, job_id=job_id, screenshot=shot)
+                ev.warn("job", "post_uncertain — kiểm tra tay trên dashboard",
+                        account=acc, job_id=job_id, screenshot=shot)
         except TaskCancelled as tc:
             if tc.reason == "shutdown":
                 self._finish(job_id, "failed", "shutdown (chưa submit, gửi lại an toàn)", shot)
@@ -461,9 +467,11 @@ class Manager:
                 self._finish(job_id, "cancelled", tc.reason, shot)
         except Exception as e:
             if page is not None and shot is None:
-                shot = await fb.screenshot(page, f"{acc}_job{job_id}_error")
+                try:
+                    shot = await fb.screenshot(page, f"{acc}_job{job_id}_error")
+                except Exception:
+                    shot = None
             if ctx.submitted:
-                # Sau Enter: mọi lỗi → uncertain, không retry (12, 15.4)
                 self._finish(job_id, "uncertain", f"post_uncertain: lỗi sau submit: {type(e).__name__}: {e}"[:500], shot)
             elif is_network_error(e) and job["attempts"] < config.get("MAX_RETRIES"):
                 n = job["attempts"] + 1
@@ -502,7 +510,6 @@ class Manager:
         while not self.shutting_down:
             try:
                 now = datetime.now()
-                ev.check_disk_space()
                 for acc in list(self.rt):
                     self.refill(acc)
                     if not self.acc_active(acc) or not self.browser.is_running(acc):

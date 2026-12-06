@@ -120,19 +120,22 @@ async def switch_sort_all(page: Page) -> bool:
     return False
 
 
+# QUAN TRỌNG: bỏ qua mọi element nằm trong [contenteditable] (ô nhập comment/status)
+# để không match nhầm text còn trong ô nhập khi Enter không gửi được (bug: báo done sai).
 _FIND_JS = """
 (needle) => {
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
   const n = norm(needle);
   if (!n) return {found: false};
-  if (!norm(document.body.innerText).includes(n)) return {found: false};
-  // tìm phần tử nhỏ nhất chứa text, rồi link permalink của comment
+  const isEditable = (el) => !!(el && el.closest && el.closest('[contenteditable="true"]'));
   let best = null;
   for (const el of document.querySelectorAll('div[dir="auto"], span[dir="auto"]')) {
+    if (isEditable(el)) continue;
     if (norm(el.innerText).includes(n)) {
       if (!best || el.innerText.length < best.innerText.length) best = el;
     }
   }
+  if (!best) return {found: false};
   let link = null;
   let node = best;
   for (let i = 0; node && i < 15; i++, node = node.parentElement) {
@@ -145,8 +148,8 @@ _FIND_JS = """
 
 
 async def find_comment_text(page: Page, text: str, scrolls: int = 6) -> dict:
-    """Scroll + tìm comment_text (đã chuẩn hóa). Trả về {found, permalink}."""
-    # FB rút gọn comment dài bằng "Xem thêm" → so khớp 120 ký tự đầu
+    """Scroll + tìm comment_text (đã chuẩn hóa). Trả về {found, permalink}.
+    Bỏ qua contenteditable → không đếm nhầm text còn trong ô nhập."""
     needle = normalize(text)[:120]
     for i in range(scrolls + 1):
         try:
