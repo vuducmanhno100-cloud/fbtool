@@ -1,6 +1,6 @@
 fastapi>=0.110
 uvicorn>=0.32.0
-camoufox[geoip]>=0.4.11
+camoufox>=0.4.11
 pystray>=0.19
 pillow>=10.0
-pyinstaller>=6.6
+pyinstaller>=6.10

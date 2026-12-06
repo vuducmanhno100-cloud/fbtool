@@ -22,29 +22,29 @@ class ProfileLocked(Exception):
 
 def _find_binary_in_dir(d: str) -> str | None:
     """Tìm binary Camoufox trong 1 thư mục (đệ quy).
-    Binary Camoufox thực tế có tên 'firefox.exe'/'firefox' (Camoufox bundle
-    Firefox đã patch), không phải 'camoufox.exe'. Vì vậy phải tìm cả 2 tên."""
+    Camoufox bundle có thể chứa cả camoufox.exe LẪN firefox.exe (binary patch).
+    Ưu tiên camoufox.exe, fallback firefox.exe."""
     if not os.path.isdir(d):
         return None
-    fallback = []
+    camoufox_hits, firefox_hits = [], []
     for root, _dirs, files in os.walk(d):
         for f in files:
             lf = f.lower()
-            # Ưu tiên camoufox.exe / camoufox
+            full = os.path.join(root, f)
             if lf in ("camoufox.exe", "camoufox"):
-                return os.path.join(root, f)
-            # Camoufox bundle thực tế là firefox.exe / firefox
-            if lf in ("firefox.exe", "firefox"):
-                return os.path.join(root, f)
-            # Fallback: file bắt đầu bằng camoufox/firefox
-            if lf.startswith(("camoufox", "firefox")):
-                fallback.append(os.path.join(root, f))
-    return fallback[0] if fallback else None
+                camoufox_hits.append(full)
+            elif lf in ("firefox.exe", "firefox"):
+                firefox_hits.append(full)
+    if camoufox_hits:
+        return camoufox_hits[0]
+    if firefox_hits:
+        return firefox_hits[0]
+    return None
 
 
 def _bundled_camoufox_exe() -> str | None:
-    """Trong EXE: Camoufox binary được bundle trong camoufox_bin/ (xem build.spec).
-    Dev: trả None → Camoufox tự dùng binary trong cache."""
+    """Trong EXE: binary Camoufox bundle trong camoufox_bin/ (xem build.spec).
+    Dev: trả None → resolve_camoufox_exe() sẽ fallback cache."""
     if not getattr(sys, "frozen", False):
         return None
     base = getattr(sys, "_MEIPASS", None)
@@ -53,11 +53,54 @@ def _bundled_camoufox_exe() -> str | None:
     bundled = os.path.join(base, "camoufox_bin")
     exe = _find_binary_in_dir(bundled)
     if exe is None:
-        listing = os.listdir(bundled) if os.path.isdir(bundled) else "(missing)"
+        try:
+            listing = os.listdir(bundled) if os.path.isdir(bundled) else "(missing)"
+        except Exception:
+            listing = "(lỗi đọc)"
         ev.warn("system",
                 f"Không tìm thấy binary Camoufox trong bundle {bundled} "
                 f"(nội dung: {listing}). Build lại bằng build.bat.")
     return exe
+
+
+def resolve_camoufox_exe() -> str:
+    """Trả path binary Camoufox. Raise RuntimeError nếu không tìm thấy.
+    Dùng chung cho BrowserManager.start() và main.selftest()."""
+    # 1. Bundle trong EXE
+    if getattr(sys, "frozen", False):
+        exe = _bundled_camoufox_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+
+    # 2. Cache Camoufox (dev mode)
+    try:
+        from camoufox.pkgman import camoufox_path
+        p = camoufox_path()
+        if p and os.path.isfile(str(p)):
+            return str(p)
+    except ImportError:
+        pass
+    except Exception as e:
+        ev.warn("system", f"camoufox_path() lỗi: {e}")
+
+    # 3. Path phổ biến
+    candidates = [
+        os.path.expanduser("~/.cache/camoufox/camoufox"),
+        os.path.expanduser("~/.cache/camoufox/firefox"),
+        os.path.expandvars(r"%LOCALAPPDATA%\camoufox\camoufox.exe"),
+        os.path.expandvars(r"%LOCALAPPDATA%\camoufox\firefox.exe"),
+        os.path.expandvars(r"%USERPROFILE%\.cache\camoufox\camoufox.exe"),
+        os.path.expandvars(r"%USERPROFILE%\.cache\camoufox\firefox.exe"),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+
+    raise RuntimeError(
+        "Không tìm thấy Camoufox binary.\n"
+        "Dev:  chạy  python -m camoufox fetch\n"
+        "EXE:  build lại bằng build.bat (đã tự chạy camoufox fetch)."
+    )
 
 
 class BrowserManager:
@@ -65,53 +108,11 @@ class BrowserManager:
         self._cms: dict[str, AsyncCamoufox] = {}
         self._contexts: dict[str, BrowserContext] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
-        self._executable = _bundled_camoufox_exe()
+        self._executable: str | None = None
 
     async def start(self):
-        """Verify Camoufox binary sẵn sàng. Fail sớm với message rõ ràng."""
-        # 1. Bundle trong EXE
-        if self._executable is not None:
-            if not os.path.isfile(self._executable):
-                raise RuntimeError(
-                    f"Bundle Camoufox lỗi: {self._executable} không tồn tại. "
-                    "Build lại bằng build.bat."
-                )
-            ev.info("system", f"Camoufox bundle: {self._executable}")
-            return
-
-        # 2. Cache (dev mode hoặc EXE không bundle)
-        try:
-            from camoufox.pkgman import camoufox_path
-            p = camoufox_path()
-            if p and os.path.isfile(str(p)):
-                self._executable = str(p)
-                ev.info("system", f"Camoufox cache: {p}")
-                return
-        except ImportError:
-            pass
-        except Exception as e:
-            ev.warn("system", f"camoufox_path() lỗi: {e}")
-
-        # 3. Path phổ biến — fallback cuối
-        candidates = [
-            os.path.expanduser("~/.cache/camoufox/camoufox"),
-            os.path.expanduser("~/.cache/camoufox/firefox"),
-            os.path.expandvars(r"%LOCALAPPDATA%\camoufox\camoufox.exe"),
-            os.path.expandvars(r"%LOCALAPPDATA%\camoufox\firefox.exe"),
-            os.path.expandvars(r"%USERPROFILE%\.cache\camoufox\camoufox.exe"),
-            os.path.expandvars(r"%USERPROFILE%\.cache\camoufox\firefox.exe"),
-        ]
-        for cand in candidates:
-            if os.path.isfile(cand):
-                self._executable = cand
-                ev.info("system", f"Camoufox tìm thấy: {cand}")
-                return
-
-        raise RuntimeError(
-            "Không tìm thấy Camoufox binary.\n"
-            "Dev:  chạy  python -m camoufox fetch\n"
-            "EXE:  build lại bằng build.bat (đã tự chạy camoufox fetch)."
-        )
+        self._executable = resolve_camoufox_exe()
+        ev.info("system", f"Camoufox binary: {self._executable}")
 
     @staticmethod
     def profile_dir(acc: str) -> str:
@@ -122,6 +123,20 @@ class BrowserManager:
 
     def is_running(self, acc: str) -> bool:
         return acc in self._contexts
+
+    def _launch_kwargs(self, pdir: str) -> dict:
+        kwargs = dict(
+            headless=False,
+            persistent_context=True,
+            user_data_dir=pdir,
+            locale="vi-VN",
+            humanize=True,
+            block_webrtc=True,
+            disable_coop=True,
+        )
+        if self._executable:
+            kwargs["executable_path"] = self._executable
+        return kwargs
 
     async def start_account(self, acc: str, create_profile: bool = False) -> BrowserContext:
         lock = self._start_locks.setdefault(acc, asyncio.Lock())
@@ -135,26 +150,18 @@ class BrowserManager:
                     raise ProfileMissing(f"thiếu thư mục profile {pdir}")
                 os.makedirs(pdir, exist_ok=True)
 
-            # Camoufox launch options. LƯU Ý:
-            # - KHÔNG set viewport: Camoufox tự randomize theo fingerprint, set tay phá stealth.
-            # - KHÔNG set user_agent: Camoufox tự sinh theo fingerprint OS/locale.
-            # - humanize=True: cursor/keystroke như người (~+15% latency, đáng cho FB).
-            # - block_webrtc=True: chặn WebRTC leak IP nội bộ.
-            # - disable_coop=True: tránh FB popup login lỗi Cross-Origin-Opener-Policy.
-            # - geoip chỉ set khi có proxy (không set vì user dùng IP VN thật).
-            kwargs = dict(
-                headless=False,           # BẮT BUỘC false — headless bị FB detect
-                persistent_context=True,
-                user_data_dir=pdir,
-                locale="vi-VN",
-                humanize=True,
-                block_webrtc=True,
-                disable_coop=True,
-            )
-            if self._executable:
-                kwargs["executable_path"] = self._executable
+            kwargs = self._launch_kwargs(pdir)
 
-            cm = AsyncCamoufox(**kwargs)
+            cm = None
+            try:
+                cm = AsyncCamoufox(**kwargs)
+            except TypeError as e:
+                if "executable_path" not in str(e).lower() or not self._executable:
+                    raise
+                os.environ["CAMOUFOX_PATH"] = self._executable
+                kwargs.pop("executable_path", None)
+                cm = AsyncCamoufox(**kwargs)
+
             try:
                 ctx = await cm.__aenter__()
             except Exception as e:
@@ -183,8 +190,6 @@ class BrowserManager:
     def _on_closed(self, acc):
         if self._contexts.pop(acc, None) is not None:
             cm = self._cms.pop(acc, None)
-            # Browser tự đóng (user tắt window / crash). Cố gọi __aexit__ để dọn process,
-            # nhưng nếu browser đã chết thì có thể treo → chạy trong task nền với timeout.
             if cm is not None:
                 async def _cleanup():
                     try:
@@ -194,7 +199,7 @@ class BrowserManager:
                 try:
                     asyncio.create_task(_cleanup())
                 except RuntimeError:
-                    pass  # không có event loop (shutdown) → bỏ qua
+                    pass
             ev.warn("system", "browser đã đóng (bị tắt tay hoặc crash)", account=acc)
 
     async def new_page(self, acc: str) -> Page:
@@ -210,8 +215,6 @@ class BrowserManager:
         cm = self._cms.pop(acc, None)
         if cm is not None:
             try:
-                # Timeout 15s: nếu browser treo (FB tab đang chặn close) → force kill,
-                # tránh tool bị treo cứng khi shutdown hoặc đóng acc.
                 await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=15)
             except Exception:
                 pass

@@ -1,10 +1,4 @@
-"""Queue + worker + scheduler cho từng account (mục 9, 12, 13, 15, 16).
-
-Mỗi account:
-  comment_queue — job user submit (job_id), giữa 2 job nghỉ MIN_DELAY_BETWEEN_JOBS (ngoài lock)
-  bg_queue      — health_check / visibility / cross_check
-  page_lock     — tại 1 thời điểm chỉ 1 task dùng browser của acc
-"""
+"""Queue + worker + scheduler cho từng account (mục 9, 12, 13, 15, 16)."""
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -62,7 +56,6 @@ class Manager:
         self._scheduler_task = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    # ------------------------------------------------------------ lifecycle
     def _make_runtime(self, acc):
         return AccountRuntime(
             acc=acc,
@@ -79,19 +72,13 @@ class Manager:
             await self.add_account_runtime(acc, start_browser=True)
             st = db.get_acc(acc)
             if not st["next_check_at"]:
-                # Stagger lịch: acc0 check ngay, acc i check sau i*interval/n.
                 offset = i * interval_default / max(1, len(accs))
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
 
         if config.get("AUTO_START_HEALTH_CHECK"):
-            # Mục 15.7: mọi acc phải có kết quả check ngay sau khi mở tool.
-            # - Acc đã tới hạn (hoặc chưa có lịch): check bình thường → health_checker
-            #   tự dời next_check_at = now + interval (reschedule=True).
-            # - Acc CHƯA tới hạn: vẫn check để có status trên dashboard, nhưng
-            #   reschedule=False để GIỮ NGUYÊN next_check_at (preserve stagger).
-            #   Lưu ý: reschedule=False chỉ có tác dụng ở nhánh healthy của health_checker
-            #   (nhánh logged_out/checkpoint/restricted luôn update next_check_at —
-            #   chấp nhận được vì acc đã có vấn đề thì lịch stagger không còn quan trọng).
+            # Mục 15.7: mọi acc có kết quả check ngay.
+            # Acc đã tới hạn: check bình thường (reschedule=True).
+            # Acc chưa tới hạn: check để có status, reschedule=False để GIỮ stagger.
             now = datetime.now()
             for acc in accs:
                 if not self.acc_active(acc):
@@ -172,7 +159,6 @@ class Manager:
                 t.cancel()
         await self.browser.stop()
 
-    # ------------------------------------------------------------ helpers
     def acc_active(self, acc) -> bool:
         st = db.get_acc(acc)
         return acc in self.rt and not st["disabled"] and st["status"] not in config.get("BLOCK_JOB_STATUSES")
@@ -246,7 +232,6 @@ class Manager:
         else:
             _push()
 
-    # ------------------------------------------------------------ disable / enable (16.1)
     async def disable_account(self, acc, status, evidence=None):
         st = db.get_acc(acc)
         if st["disabled"]:
@@ -294,14 +279,12 @@ class Manager:
         rt = self.rt.get(acc)
         if not rt:
             raise RuntimeError("acc chưa có runtime")
-        # Acquire page_lock khi mở lại browser — tránh race với export
         async with rt.page_lock:
             db.update_acc(acc, disabled=0)
             await self.browser.start_account(acc)
         ev.info("account", "user bật lại acc → chạy health check", account=acc)
         self.push_health(acc, "on_demand")
 
-    # ------------------------------------------------------------ workers
     async def _comment_worker(self, acc):
         rt = self.rt[acc]
         while not self.shutting_down:
@@ -375,7 +358,6 @@ class Manager:
         if st["status"] in ("unknown", "checking") or stale:
             await health_checker.run(self, acc, "pre_job", ["me"])
 
-    # ------------------------------------------------------------ comment job (mục 9, 12, 14)
     async def _step_pause_plain(self):
         await asyncio.sleep(config.get("STEP_DELAY_SECONDS"))
 
@@ -398,10 +380,8 @@ class Manager:
         shot = None
         try:
             page = await self.browser.new_page(acc)
-            # a. mở bài
             await fb.goto(page, job["post_url"])
             await self._step_pause(ctx, "a. mở bài viết")
-            # b. check login
             kind = fb.url_kind(page.url)
             if kind:
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_{kind}")
@@ -414,7 +394,6 @@ class Manager:
                 self._finish(job_id, "failed", "post_unavailable: bài không mở được với acc này", shot)
                 return
             await self._step_pause(ctx, "b. check login")
-            # c. tìm comment box
             box = await fb.find_comment_box(page)
             if not box:
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_nobox")
@@ -423,14 +402,12 @@ class Manager:
                 return
             await box.click()
             await self._step_pause(ctx, "c. click comment box")
-            # d. paste
             await fb.type_comment(page, box, job["comment_text"])
             if not await fb.box_contains(box, job["comment_text"][:60]):
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_paste")
                 self._finish(job_id, "failed", "paste_failed: nội dung trong ô không khớp", shot)
                 return
             await self._step_pause(ctx, "d. paste comment")
-            # e. ghi submit_attempted_at + COMMIT trước khi bấm Enter (mục 12)
             if ctx.cancel_reason or self.shutting_down:
                 raise TaskCancelled(ctx.cancel_reason or "shutdown")
             db.update_job(job_id, submit_attempted_at=db.now(), step="e. submit")
@@ -438,20 +415,16 @@ class Manager:
             await page.keyboard.press("Enter")
             ev.info("job", "đã bấm Enter", account=acc, job_id=job_id)
             await self._step_pause(ctx, "e. đã submit")
-            # f. verify
             db.update_job(job_id, step="f. verify")
             shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
 
-            # CHECK 1: dùng lại biến `box` cũ (không gọi find_comment_box lần 2)
+            # CHECK 1: dùng lại biến box cũ
             box_still_has_text = False
             try:
                 box_still_has_text = await fb.box_contains(box, job["comment_text"][:60])
             except Exception:
                 pass
             if box_still_has_text:
-                # Chữ vẫn trong ô nhập → nhiều khả năng Enter không gửi được.
-                # KHÔNG khẳng định chắc chắn chưa post. Đánh uncertain + schedule
-                # visibility check để acc khác xác minh.
                 self._finish(job_id, "uncertain",
                              "submit_failed: chữ vẫn trong ô nhập sau Enter "
                              "(Enter không gửi được) — tool KHÔNG tự bấm lại, kiểm tra tay", shot)
@@ -480,8 +453,6 @@ class Manager:
             else:
                 self._finish(job_id, "uncertain", "post_uncertain: đã submit nhưng chưa thấy comment "
                              "(có thể đang chờ duyệt) — KHÔNG tự gửi lại", shot)
-                # Fix 3: schedule visibility check để acc khác xác minh
-                # (nếu acc khác thấy comment → job tự chuyển done, không cần user check tay)
                 self.schedule_visibility(job_id, acc)
                 ev.warn("job", "post_uncertain — đã queue visibility check, chờ acc khác xác minh",
                         account=acc, job_id=job_id, screenshot=shot)
@@ -529,7 +500,6 @@ class Manager:
             ev.event("error" if status == "failed" else "warn", "job", f"{status.upper()}: {error}",
                      account=job["account"], job_id=job_id, screenshot=shot)
 
-    # ------------------------------------------------------------ scheduler (13, 16.3)
     async def _scheduler(self):
         import visibility_checker
         while not self.shutting_down:

@@ -39,7 +39,7 @@ async def goto(page: Page, url: str):
     try:
         await page.wait_for_load_state("networkidle", timeout=10_000)
     except Exception:
-        pass  # FB hiếm khi idle hẳn; domcontentloaded là đủ
+        pass
 
 
 async def screenshot(page: Page, name: str) -> str | None:
@@ -102,7 +102,6 @@ async def box_contains(box, text: str) -> bool:
 
 
 async def switch_sort_all(page: Page) -> bool:
-    """Đổi sort comment sang 'Tất cả bình luận' / 'Mới nhất' nếu có."""
     for t in SORT_MENU_TEXTS:
         btn = page.get_by_text(t, exact=True)
         try:
@@ -120,8 +119,8 @@ async def switch_sort_all(page: Page) -> bool:
     return False
 
 
-# QUAN TRỌNG: bỏ qua mọi element nằm trong [contenteditable] (ô nhập comment/status)
-# để không match nhầm text còn trong ô nhập khi Enter không gửi được (bug: báo done sai).
+# QUAN TRỌNG: bỏ qua mọi element nằm trong [contenteditable] (ô nhập comment)
+# để không match nhầm text còn trong ô nhập khi Enter không gửi được.
 _FIND_JS = """
 (needle) => {
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
@@ -148,8 +147,7 @@ _FIND_JS = """
 
 
 async def find_comment_text(page: Page, text: str, scrolls: int = 6) -> dict:
-    """Scroll + tìm comment_text (đã chuẩn hóa). Trả về {found, permalink}.
-    Bỏ qua contenteditable → không đếm nhầm text còn trong ô nhập."""
+    """Scroll + tìm comment_text (đã chuẩn hóa). Bỏ qua contenteditable."""
     needle = normalize(text)[:120]
     for i in range(scrolls + 1):
         try:

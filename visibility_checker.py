@@ -1,5 +1,4 @@
-"""Visibility check (ghosting, mục 2) + check chéo giữa các acc (16.3).
-Chạy trong bg_queue của acc đi check, đang giữ page_lock[checker]."""
+"""Visibility check (ghosting, mục 2) + check chéo giữa các acc (16.3)."""
 from datetime import datetime
 
 import config
@@ -9,7 +8,6 @@ import fb_actions as fb
 
 
 async def _look_for_comment(mgr, checker, post_url, text, tag):
-    """→ ('visible'|'hidden'|'unverified', screenshot, note)"""
     page = await mgr.browser.new_page(checker)
     try:
         await fb.goto(page, post_url)
@@ -34,8 +32,6 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
 
 async def run_visibility(mgr, checker, task):
     job = db.get_job(task["job_id"])
-    # Nhận cả job uncertain — để schedule_visibility() sau submit_failed / post_uncertain
-    # có tác dụng (acc khác xác minh giúp).
     if not job or job["status"] not in ("done", "uncertain"):
         return
     is_uncertain = job["status"] == "uncertain"
@@ -62,7 +58,6 @@ async def run_visibility(mgr, checker, task):
 
     old = job["visibility"]
 
-    # uncertain + acc khác THẤY comment → chắc chắn đã post → nâng lên done.
     if is_uncertain and result == "visible":
         db.update_job(job["id"], status="done", visibility="visible",
                       visibility_checked_by=checker,
@@ -75,11 +70,6 @@ async def run_visibility(mgr, checker, task):
     db.update_job(job["id"], visibility=result, visibility_checked_by=checker)
     label = "re-check " if recheck else ""
 
-    # Fix 2: phân biệt "hidden" khi job đang uncertain (nhiều khả năng CHƯA đăng)
-    # với "hidden" khi job đã done (đúng nghĩa ghosting). Trước đây ghi log error
-    # "ghosting_detected" cho cả hai khiến user tưởng acc bị Facebook ẩn comment,
-    # trong khi thực tế comment có thể chưa hề được post (Enter không gửi được,
-    # hoặc comment đang chờ duyệt).
     if result == "hidden":
         if is_uncertain:
             ev.warn("visibility",
@@ -97,7 +87,6 @@ async def run_visibility(mgr, checker, task):
         ev.info("visibility", msg, account=job["account"], job_id=job["id"], screenshot=shot)
 
 
-# ---------------------------------------------------------------- check chéo (16.3)
 def schedule_cross_checks(mgr):
     healthy = [a for a in mgr.rt if mgr.acc_active(a) and db.get_acc_status(a) == "healthy"]
     if len(healthy) < 2:

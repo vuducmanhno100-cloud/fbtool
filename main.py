@@ -61,7 +61,6 @@ def require_acc(acc):
         raise HTTPException(404, f"không có account {acc}")
 
 
-# ================================================================ jobs
 class JobIn(BaseModel):
     account: str
     post_url: str
@@ -139,7 +138,6 @@ async def resend(job_id: int, confirm: bool = False):
                                   comment_text=j["comment_text"], force=True))
 
 
-# ================================================================ accounts
 def acc_view(acc):
     st = db.get_acc(acc)
     rt = mgr.rt.get(acc)
@@ -222,7 +220,6 @@ async def put_health_config(acc: str, cfg: HealthCfg):
     if "interval_minutes" in vals and vals["interval_minutes"] < 30:
         raise HTTPException(400, "interval tối thiểu 30 phút")
 
-    # Chỉ dời lịch khi interval THỰC SỰ thay đổi (dashboard luôn gửi interval mỗi lần Lưu)
     old_interval = config.health_config(acc).get("interval_minutes")
     interval_changed = "interval_minutes" in vals and vals["interval_minutes"] != old_interval
 
@@ -275,7 +272,6 @@ async def delete_account(acc: str, confirm: bool = False, keep_profile: bool = T
     return {"ok": True}
 
 
-# ================================================================ events (long-poll)
 @app.get("/api/events")
 async def events(since: int = 0, wait: int = Query(25, le=30)):
     if since <= 0:
@@ -288,7 +284,6 @@ async def events(since: int = 0, wait: int = Query(25, le=30)):
     return []
 
 
-# ================================================================ system
 @app.get("/api/system")
 async def system():
     return {"data_dir": config.DATA_DIR, "shutting_down": mgr.shutting_down,
@@ -305,14 +300,6 @@ async def open_data_dir():
 
 @app.post("/api/system/export")
 async def export_data():
-    """Zip toàn bộ AppData\\FBCommentTool ra Desktop.
-
-    Giữ page_lock của MỌI acc không disabled trong suốt lúc nén. Bug fix:
-    - Trước đây chỉ lock acc đang có browser chạy → acc browser vừa crash (chưa bị tắt)
-      vẫn có thể bị worker gọi new_page() → tự mở browser giữa lúc nén → file session bị khóa lại.
-    - enable_account() giờ cũng acquire page_lock (worker.py) → không race được nữa.
-    Acc đang bận (không acquire lock trong 1s) bị bỏ qua + cảnh báo.
-    """
     desktop = os.path.join(os.path.expanduser("~"), "Desktop")
     os.makedirs(desktop, exist_ok=True)
     out = os.path.join(desktop, f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
@@ -322,8 +309,6 @@ async def export_data():
     closed: list[str] = []
     skipped = 0
 
-    # Acquire lock cho TẤT CẢ acc không disabled (dù browser đang chạy hay không).
-    # Acc disabled → worker skip, không mở browser → không cần lock.
     for acc in config.accounts():
         st = db.get_acc(acc)
         if st["disabled"]:
@@ -337,7 +322,6 @@ async def export_data():
         except asyncio.TimeoutError:
             busy_skipped.append(acc)
 
-    # Đóng browser của acc đang có browser mở (đã giữ lock)
     for acc in list(held_locks):
         if not browser.is_running(acc):
             continue
@@ -361,7 +345,6 @@ async def export_data():
             return n
         skipped = await asyncio.to_thread(do_zip)
     finally:
-        # Mở lại browser acc đã tạm đóng, rồi release lock (theo thứ tự ngược lại)
         for acc in closed:
             try:
                 st = db.get_acc(acc)
@@ -379,7 +362,7 @@ async def export_data():
     if closed:
         msg += f" (tạm đóng {len(closed)} browser)"
     if busy_skipped:
-        msg += f" — BỎ QUA {len(busy_skipped)} acc đang bận ({', '.join(busy_skipped)}): session của các acc này có thể không đầy đủ"
+        msg += f" — BỎ QUA {len(busy_skipped)} acc đang bận ({', '.join(busy_skipped)}): session có thể không đầy đủ"
     if skipped:
         msg += f" — bỏ qua {skipped} file bị khóa"
     ev.info("system", msg)
@@ -407,7 +390,6 @@ async def http_exc(_req, exc: HTTPException):
     return JSONResponse(body, status_code=exc.status_code)
 
 
-# ================================================================ process helpers
 def open_folder(path):
     if sys.platform == "win32":
         os.startfile(path)  # noqa
@@ -432,31 +414,32 @@ def port_in_use(host, port) -> bool:
 
 
 def selftest() -> int:
-    """`FBCommentTool.exe --selftest`: kiểm tra EXE mở được Camoufox bundle rồi thoát.
-    Kết quả ghi vào logs\\selftest.txt (EXE --windowed không có console)."""
+    """`FBCommentTool.exe --selftest`: kiểm tra EXE mở được Camoufox bundle.
+    Chạy được cả dev (cache) lẫn EXE (bundle)."""
     import traceback
-    from browser_manager import _bundled_camoufox_exe
+    from browser_manager import resolve_camoufox_exe
     from camoufox.async_api import AsyncCamoufox
 
     out = os.path.join(config.LOG_DIR, "selftest.txt")
     try:
-        exe = _bundled_camoufox_exe()
-        if not exe:
-            raise RuntimeError("Không tìm thấy Camoufox binary trong EXE (camoufox_bin/)")
+        exe = resolve_camoufox_exe()
 
         async def run():
             cm = AsyncCamoufox(headless=True, executable_path=exe, humanize=False)
-            ctx = await cm.__aenter__()
+            browser_obj = await cm.__aenter__()
             try:
-                page = await ctx.new_page()
+                page = await browser_obj.new_page()
                 await page.goto("about:blank")
                 ua = await page.evaluate("() => navigator.userAgent")
                 return ua
             finally:
-                await cm.__aexit__(None, None, None)
+                try:
+                    await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=15)
+                except Exception:
+                    pass
 
         ua = asyncio.run(run())
-        msg, code = f"OK: Camoufox {ua}", 0
+        msg, code = f"OK: Camoufox\nUA: {ua}\nBinary: {exe}", 0
     except Exception:
         msg, code = "FAIL:\n" + traceback.format_exc(), 1
     with open(out, "w", encoding="utf-8") as f:
@@ -466,9 +449,9 @@ def selftest() -> int:
 
 def main():
     global server
+    ev.setup_logging()
     if "--selftest" in sys.argv:
         sys.exit(selftest())
-    ev.setup_logging()
     host, port = config.get("HOST"), config.get("PORT")
     url = f"http://{dash_host()}:{port}"
     if port_in_use(host, port):
