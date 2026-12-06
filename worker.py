@@ -79,16 +79,23 @@ class Manager:
             await self.add_account_runtime(acc, start_browser=True)
             st = db.get_acc(acc)
             if not st["next_check_at"]:
-                # Bug fix: stagger lịch. acc0 check ngay, acc i check sau i*interval/n.
-                # Trước đây 'i == 0' khiến acc0 đợi full interval mới check lần đầu.
+                # Stagger lịch: acc0 check ngay, acc i check sau i*interval/n.
                 offset = i * interval_default / max(1, len(accs))
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
+
         if config.get("AUTO_START_HEALTH_CHECK"):
-            # Bug fix: bỏ reschedule=False. Để check xong tự cập nhật next_check_at,
-            # tránh scheduler tick 30s sau lại thấy next_check_at đã qua → double-check acc0.
+            # Bug fix: chỉ push check khởi động cho acc ĐÃ TỚI HẠN (hoặc chưa có lịch).
+            # Acc chưa tới hạn phải giữ nguyên next_check_at lệch giờ đã stagger.
+            # Trước đây push tất cả khiến check xong mọi acc đều update
+            # next_check_at = now + interval → mất stagger, 3 acc check cùng giờ mỗi ngày.
+            now = datetime.now()
             for acc in accs:
-                if self.acc_active(acc):
+                if not self.acc_active(acc):
+                    continue
+                nxt = db.parse(db.get_acc(acc)["next_check_at"])
+                if not nxt or now >= nxt:
                     self.push_health(acc, "scheduled")
+
         if not db.meta_get("next_cross_check_at"):
             half = config.get("CROSS_CHECK_INTERVAL_MINUTES") / 2
             db.meta_set("next_cross_check_at", db.ts(datetime.now() + timedelta(minutes=half)))
@@ -278,8 +285,15 @@ class Manager:
     async def enable_account(self, acc):
         if not self.browser.profile_exists(acc):
             raise ProfileMissing("chưa có profile, dùng [Fix] để đăng nhập")
-        db.update_acc(acc, disabled=0)
-        await self.browser.start_account(acc)
+        rt = self.rt.get(acc)
+        if not rt:
+            raise RuntimeError("acc chưa có runtime")
+        # Bug fix: acquire page_lock khi mở lại browser — tránh race với export
+        # (nếu export đang giữ lock để nén, enable_account phải đợi, không mở browser
+        #  giữa lúc nén làm file session bị khóa lại).
+        async with rt.page_lock:
+            db.update_acc(acc, disabled=0)
+            await self.browser.start_account(acc)
         ev.info("account", "user bật lại acc → chạy health check", account=acc)
         self.push_health(acc, "on_demand")
 
@@ -424,8 +438,7 @@ class Manager:
             db.update_job(job_id, step="f. verify")
             shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
 
-            # CHECK 1 (bug fix): dùng lại biến `box` cũ — không gọi find_comment_box() lần nữa
-            # (trang có thể có nhiều ô nhập: ô reply, ô của bài khác; gọi lại sẽ lấy nhầm ô).
+            # CHECK 1: dùng lại biến `box` cũ (không gọi find_comment_box lần 2)
             box_still_has_text = False
             try:
                 box_still_has_text = await fb.box_contains(box, job["comment_text"][:60])
@@ -433,9 +446,9 @@ class Manager:
                 pass
             if box_still_has_text:
                 # Chữ vẫn trong ô nhập → nhiều khả năng Enter không gửi được.
-                # Nhưng KHÔNG khẳng định "chắc chắn chưa post" (có edge case FB giữ text
-                # sau khi gửi). Vì vậy để visibility="pending" (theo _finish) và
-                # schedule visibility check để acc khác xác minh — KHÔNG tự bấm lại.
+                # KHÔNG khẳng định chắc chắn chưa post (có edge case FB giữ text sau khi gửi).
+                # Đánh uncertain + schedule visibility check để acc khác xác minh (bug fix:
+                # run_visibility giờ nhận cả uncertain, trước đây check không chạy).
                 self._finish(job_id, "uncertain",
                              "submit_failed: chữ vẫn trong ô nhập sau Enter "
                              "(Enter không gửi được) — tool KHÔNG tự bấm lại, kiểm tra tay", shot)
@@ -444,7 +457,7 @@ class Manager:
                         account=acc, job_id=job_id, screenshot=shot)
                 return
 
-            # CHECK 2 (bug fix): tìm comment trong feed (đã bỏ qua contenteditable trong _FIND_JS)
+            # CHECK 2: tìm comment trong feed (đã bỏ qua contenteditable trong _FIND_JS)
             found = await fb.find_comment_text(page, job["comment_text"], scrolls=3)
             if not found["found"]:
                 await asyncio.sleep(5)
@@ -516,13 +529,10 @@ class Manager:
         while not self.shutting_down:
             try:
                 now = datetime.now()
-                # Bug fix: gọi check_disk_space() — trước đây bị mất dòng này,
-                # dashboard không cảnh báo khi ổ sắp đầy. Giả định signature không tham số
-                # (event_logger tự đọc config.DATA_DIR). Nếu signature khác, sửa theo hàm hiện có.
                 try:
                     ev.check_disk_space()
                 except AttributeError:
-                    pass  # event_logger bản cũ không có hàm này → bỏ qua
+                    pass
                 except Exception as e:
                     ev.warn("system", f"check_disk_space lỗi: {e}")
 

@@ -34,9 +34,14 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
 
 async def run_visibility(mgr, checker, task):
     job = db.get_job(task["job_id"])
-    if not job or job["status"] != "done":
+    # Bug fix: nhận cả job uncertain — trước đây chỉ nhận done nên schedule_visibility()
+    # sau submit_failed không có tác dụng (job đang uncertain → return ngay → visibility
+    # kẹt pending mãi, không bao giờ được acc khác xác minh).
+    if not job or job["status"] not in ("done", "uncertain"):
         return
+    is_uncertain = job["status"] == "uncertain"
     recheck = task.get("recheck")
+
     try:
         result, shot, note = await _look_for_comment(
             mgr, checker, job["post_url"], job["comment_text"], f"vis_job{job['id']}_by_{checker}")
@@ -45,7 +50,7 @@ async def run_visibility(mgr, checker, task):
 
     if result == "unverified":
         nxt = [c for c in task.get("candidates", []) if mgr.acc_active(c)]
-        if nxt:  # thử acc khác (fallback chain)
+        if nxt:
             mgr.push_bg(nxt[0], {**task, "candidates": nxt[1:]})
             return
         if recheck:
@@ -57,10 +62,23 @@ async def run_visibility(mgr, checker, task):
         return
 
     old = job["visibility"]
+
+    # Nếu job đang uncertain mà acc khác THẤY comment → chắc chắn đã post → nâng lên done.
+    # Ngược lại (hidden/unverified) thì giữ uncertain, chỉ cập nhật visibility làm evidence.
+    if is_uncertain and result == "visible":
+        db.update_job(job["id"], status="done", visibility="visible",
+                      visibility_checked_by=checker,
+                      error=f"[verified visible by {checker}] " + (job["error"] or ""))
+        ev.info("visibility",
+                f"job #{job['id']} uncertain → done (comment thấy bởi {checker})",
+                account=job["account"], job_id=job["id"], screenshot=shot)
+        return
+
     db.update_job(job["id"], visibility=result, visibility_checked_by=checker)
     label = "re-check " if recheck else ""
     if result == "hidden":
-        ev.error("visibility", f"ghosting_detected: {label}acc {checker} không thấy comment",
+        extra = " (job uncertain — có thể ghosting)" if is_uncertain else ""
+        ev.error("visibility", f"ghosting_detected: {label}acc {checker} không thấy comment{extra}",
                  account=job["account"], job_id=job["id"], screenshot=shot)
     else:
         msg = f"{label}visibility = visible (checked by {checker})"
@@ -75,7 +93,6 @@ def schedule_cross_checks(mgr):
     if len(healthy) < 2:
         ev.info("account", "cross_check_skipped: cần ít nhất 2 acc healthy")
         return
-    # round-robin, xoay điểm bắt đầu theo ngày để cặp thay đổi
     shift = datetime.now().toordinal() % len(healthy)
     order = healthy[shift:] + healthy[:shift]
     for i, checker in enumerate(order):
