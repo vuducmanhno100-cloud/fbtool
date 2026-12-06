@@ -1,4 +1,5 @@
 """Visibility check (ghosting, mục 2) + check chéo giữa các acc (16.3)."""
+import asyncio
 from datetime import datetime
 
 import config
@@ -11,7 +12,9 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
     page = await mgr.browser.new_page(checker)
     try:
         await fb.goto(page, post_url)
-        await mgr._step_pause_plain()
+        # FIX: visibility check không cần pause dài như comment job — chỉ cần
+        # page load xong để check DOM. Giảm 5s → 2s.
+        await asyncio.sleep(2)
         if fb.url_kind(page.url):
             return "unverified", None, f"{checker} bị {fb.url_kind(page.url)}"
         if await fb.content_unavailable(page):
@@ -19,8 +22,11 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
         if await fb.needs_join_group(page):
             return "unverified", await fb.screenshot(page, tag), f"{checker} chưa join group"
         await fb.switch_sort_all(page)
-        await mgr._step_pause_plain()
-        r = await fb.find_comment_text(page, text, scrolls=8)
+        # FIX: pause ngắn sau switch sort — trước đây 5s, giảm còn 1s.
+        await asyncio.sleep(1)
+        # FIX: scrolls 8 → 5 — đủ cho hầu hết trường hợp, giảm lock hold ~5s.
+        # Comment job cùng acc không bị block quá lâu.
+        r = await fb.find_comment_text(page, text, scrolls=5)
         shot = await fb.screenshot(page, tag)
         return ("visible" if r["found"] else "hidden"), shot, None
     finally:
@@ -108,7 +114,7 @@ async def run_cross_check(mgr, checker, target):
     try:
         if profile_url:
             await fb.goto(page, profile_url)
-            await mgr._step_pause_plain()
+            await asyncio.sleep(2)  # ngắn hơn _step_pause_plain(5s) — chỉ cần profile render
             if fb.url_kind(page.url):
                 profile_result = "error"
             elif await fb.content_unavailable(page):

@@ -128,7 +128,7 @@ async def mark_done(job_id: int):
 
 @app.post("/api/jobs/{job_id}/resend")
 async def resend(job_id: int, confirm: bool = False):
-    check_running()
+    # Không cần check_running() ở đây — create_job() (gọi cuối hàm) đã tự gọi.
     j = db.get_job(job_id)
     if not j or j["status"] not in ("failed", "uncertain", "cancelled"):
         raise HTTPException(409, "chỉ gửi lại job failed/uncertain/cancelled")

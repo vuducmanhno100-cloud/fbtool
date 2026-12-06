@@ -76,9 +76,6 @@ class Manager:
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
 
         if config.get("AUTO_START_HEALTH_CHECK"):
-            # Mục 15.7: mọi acc có kết quả check ngay.
-            # Acc đã tới hạn: check bình thường (reschedule=True).
-            # Acc chưa tới hạn: check để có status, reschedule=False để GIỮ stagger.
             now = datetime.now()
             for acc in accs:
                 if not self.acc_active(acc):
@@ -244,7 +241,7 @@ class Manager:
         if not rt:
             return
         rt.in_queue.clear()
-        # FIX: check push_bg return — nếu queue đầy thì đánh unverified để job không kẹt pending
+        # Check push_bg return — queue đầy thì đánh unverified để job không kẹt pending
         while not rt.bg_queue.empty():
             t = rt.bg_queue.get_nowait()
             if t["type"] == "visibility":
@@ -254,7 +251,6 @@ class Manager:
                     pushed = self.push_bg(nxt[0], {**t, "candidates": nxt[1:]})
                 if not pushed and not t.get("recheck"):
                     db.update_job(t["job_id"], visibility="unverified")
-            # health task: bỏ luôn, scheduler sẽ push lại nếu cần
         rt.pending_health = False
         if rt.current and not rt.current.submitted:
             rt.current.cancel_reason = "account_blocked"
@@ -328,11 +324,13 @@ class Manager:
         rt = self.rt[acc]
         while not self.shutting_down:
             task = await rt.bg_queue.get()
-            if task["type"] == "health":
-                rt.pending_health = False
-            if acc not in self.rt or (self.is_blocked(acc) and task["type"] != "health"):
-                continue
+            # FIX: pending_health chỉ reset khi task health xử lý XONG (finally),
+            # không reset ở đầu task. Trước đây reset đầu task khiến scheduler
+            # (tick 30s) có thể push thêm 1 health check khi task cũ đang chạy
+            # → double-check nếu health check chạy > 30s (3 bước × 5s pause).
             try:
+                if acc not in self.rt or (self.is_blocked(acc) and task["type"] != "health"):
+                    continue
                 rt.bg_waiting = True
                 async with rt.page_lock:
                     rt.bg_waiting = False
@@ -351,6 +349,8 @@ class Manager:
                 ev.error("system", f"bg task {task['type']} lỗi: {e}", account=acc)
             finally:
                 rt.bg_waiting = False
+                if task["type"] == "health":
+                    rt.pending_health = False
 
     async def ensure_fresh_health(self, acc):
         import health_checker
@@ -421,7 +421,6 @@ class Manager:
             db.update_job(job_id, step="f. verify")
             shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
 
-            # CHECK 1: dùng lại biến box cũ
             box_still_has_text = False
             try:
                 box_still_has_text = await fb.box_contains(box, job["comment_text"][:60])
@@ -436,7 +435,6 @@ class Manager:
                         account=acc, job_id=job_id, screenshot=shot)
                 return
 
-            # CHECK 2: tìm comment trong feed
             found = await fb.find_comment_text(page, job["comment_text"], scrolls=3)
             if not found["found"]:
                 await asyncio.sleep(5)
