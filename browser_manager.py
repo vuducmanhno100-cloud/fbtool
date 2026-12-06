@@ -152,14 +152,27 @@ class BrowserManager:
 
             kwargs = self._launch_kwargs(pdir)
 
-            cm = None
+            # FIX: fallback tất cả kwarg có thể bị Camoufox version cũ từ chối
+            # (executable_path, block_webrtc, disable_coop). Trước đây chỉ fallback
+            # executable_path → crash nếu version cũ thiếu kwarg khác.
             try:
                 cm = AsyncCamoufox(**kwargs)
             except TypeError as e:
-                if "executable_path" not in str(e).lower() or not self._executable:
+                err = str(e).lower()
+                fallback_keys = ("executable_path", "block_webrtc", "disable_coop")
+                removed = []
+                for k in fallback_keys:
+                    if k in kwargs and k in err:
+                        removed.append(k)
+                if not removed:
                     raise
-                os.environ["CAMOUFOX_PATH"] = self._executable
-                kwargs.pop("executable_path", None)
+                for k in removed:
+                    val = kwargs.pop(k)
+                    if k == "executable_path" and val:
+                        os.environ["CAMOUFOX_PATH"] = val
+                ev.warn("system",
+                        f"Camoufox không nhận kwarg {removed} — fallback. "
+                        f"Cân nhắc nâng cấp camoufox.", account=acc)
                 cm = AsyncCamoufox(**kwargs)
 
             try:
@@ -216,6 +229,11 @@ class BrowserManager:
         if cm is not None:
             try:
                 await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=15)
+            except asyncio.TimeoutError:
+                # FIX: trước đây im lặng → khó debug khi profile bị lock lần sau
+                ev.warn("system",
+                        f"stop_account timeout cho {acc} — browser có thể vẫn chạy ngầm, "
+                        f"kiểm tra Task Manager nếu profile bị lock", account=acc)
             except Exception:
                 pass
             ev.info("system", "đã đóng Camoufox", account=acc)

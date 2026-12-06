@@ -94,9 +94,11 @@ async def run(mgr, acc, trigger, steps, reschedule=True):
                           evidence_screenshot=shot, last_error=None, **common)
             ev.warn("account", f"nghi vấn {result} (lần 1) — check lại sau {retry_min} phút · \"{evidence[:100]}\"",
                     account=acc, screenshot=shot)
-            # check lại đúng các bước đã phát hiện (không chờ sang ngày hôm sau)
+            # check lại đúng các bước đã phát hiện (không chờ sang ngày hôm sau).
+            # FIX: reschedule=True — nếu recheck trả về healthy thì phải reset next_check_at,
+            # tránh scheduler spam check mỗi 30s vì next_check_at đã qua.
             recheck_steps = list(dict.fromkeys(["me", step_failed]))
-            mgr._loop.call_later(retry_min * 60, mgr.push_health, acc, "scheduled", recheck_steps, False)
+            mgr._loop.call_later(retry_min * 60, mgr.push_health, acc, "scheduled", recheck_steps, True)
             return keep
         db.update_acc(acc, consecutive_flags=flags, evidence_text=evidence, evidence_screenshot=shot,
                       last_error=None, next_check_at=db.ts(nxt), **common)

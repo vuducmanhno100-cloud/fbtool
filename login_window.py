@@ -18,8 +18,13 @@ async def run_fix(mgr, acc):
     if acc in _active:
         return
     _active.add(acc)
-    rt = mgr.rt.get(acc)
     try:
+        # FIX: check rt None trước khi dùng — acc có thể bị xóa trong lúc chờ
+        rt = mgr.rt.get(acc)
+        if not rt:
+            ev.warn("account", "Fix bỏ qua: acc không còn trong runtime (đã bị xóa?)", account=acc)
+            return
+
         async with rt.page_lock:  # không cho job/check chạy song song khi user đang login
             first_time = not mgr.browser.profile_exists(acc)
             await mgr.browser.start_account(acc, create_profile=True)

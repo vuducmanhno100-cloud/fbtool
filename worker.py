@@ -244,14 +244,17 @@ class Manager:
         if not rt:
             return
         rt.in_queue.clear()
+        # FIX: check push_bg return — nếu queue đầy thì đánh unverified để job không kẹt pending
         while not rt.bg_queue.empty():
             t = rt.bg_queue.get_nowait()
             if t["type"] == "visibility":
                 nxt = [c for c in t["candidates"] if self.acc_active(c)]
+                pushed = False
                 if nxt:
-                    self.push_bg(nxt[0], {**t, "candidates": nxt[1:]})
-                elif not t.get("recheck"):
+                    pushed = self.push_bg(nxt[0], {**t, "candidates": nxt[1:]})
+                if not pushed and not t.get("recheck"):
                     db.update_job(t["job_id"], visibility="unverified")
+            # health task: bỏ luôn, scheduler sẽ push lại nếu cần
         rt.pending_health = False
         if rt.current and not rt.current.submitted:
             rt.current.cancel_reason = "account_blocked"
