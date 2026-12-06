@@ -1,0 +1,182 @@
+"""Cấu hình chung + per-account. Giá trị mặc định ở đây, override trong
+%APPDATA%\\FBCommentTool\\config.json (dashboard ghi vào file này)."""
+import copy
+import json
+import os
+import re
+import sys
+import threading
+
+APP_NAME = "FBCommentTool"
+
+# ---------------------------------------------------------------- paths (mục 5)
+# __file__ KHÔNG dùng cho data (PyInstaller --onefile extract ra temp)
+if os.environ.get("APPDATA"):
+    DATA_DIR = os.path.join(os.environ["APPDATA"], APP_NAME)
+else:  # chạy dev trên Linux/macOS
+    DATA_DIR = os.path.join(os.path.expanduser("~"), "." + APP_NAME)
+
+DB_PATH = os.path.join(DATA_DIR, "fb_tool.db")
+PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
+SCREENSHOTS_DIR = os.path.join(DATA_DIR, "screenshots")
+LOG_DIR = os.path.join(DATA_DIR, "logs")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+
+
+def resource_path(rel: str) -> str:
+    """Đường dẫn tới file bundled (static/...) — chạy được cả dev lẫn EXE."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+
+def ensure_dirs():
+    for d in (DATA_DIR, PROFILES_DIR, SCREENSHOTS_DIR, LOG_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+# ---------------------------------------------------------------- defaults (mục 8, 13, 15, 16)
+DEFAULTS = {
+    "HOST": "127.0.0.1",
+    "PORT": 8765,
+    "OPEN_DASHBOARD_ON_START": True,
+
+    "HEADLESS": False,
+
+    "MIN_DELAY_BETWEEN_JOBS": 60,
+    "STEP_DELAY_SECONDS": 5,
+    "ELEMENT_TIMEOUT_SECONDS": 20,
+    "PAGE_LOAD_TIMEOUT_SECONDS": 45,
+    "RECHECK_VISIBILITY_MINUTES": 10,
+    "BLOCK_JOB_STATUSES": ["restricted", "group_restricted", "checkpoint", "logged_out", "no_profile"],
+    "AUTO_START_HEALTH_CHECK": True,
+    "AUTO_CLOSE_BROWSER_ON_BLOCK": True,
+
+    "DUPLICATE_WINDOW_MINUTES": 60,
+    "SHUTDOWN_TIMEOUT": 90,
+    "MAX_RETRIES": 2,
+    "RETRY_DELAY_SECONDS": 30,
+    "COMMENT_QUEUE_MAX": 10,
+    "BG_QUEUE_MAX": 5,
+
+    "HEALTH_RETRY_MINUTES": 5,
+    "LOGIN_WINDOW_TIMEOUT_MINUTES": 15,
+
+    "CROSS_CHECK_ENABLED": True,
+    "CROSS_CHECK_INTERVAL_MINUTES": 1440,
+
+    "HEALTH_CHECK_DEFAULT": {
+        "enabled": True,
+        "interval_minutes": 1440,
+        "check_before_job_if_older_than_minutes": 1440,
+        "steps": ["me"],
+    },
+
+    "RESTRICTION_PATTERNS": [
+        "you're temporarily restricted", "you are temporarily restricted",
+        "temporarily blocked", "your account has been restricted",
+        "your account is restricted", "we limited", "we've limited",
+        "you can't comment", "you can't post", "violated our community standards",
+        "tạm thời bị hạn chế", "tạm thời bị chặn", "tài khoản của bạn bị hạn chế",
+        "bạn không thể bình luận", "bạn không thể đăng", "vi phạm tiêu chuẩn cộng đồng",
+    ],
+    "GROUP_RESTRICTION_PATTERNS": [
+        "you can't post in groups right now", "can't post or comment in groups",
+        "bạn không thể đăng trong nhóm", "không thể đăng hoặc bình luận trong nhóm",
+    ],
+    "CONTENT_UNAVAILABLE_PATTERNS": [
+        "this content isn't available", "content isn't available right now",
+        "this page isn't available", "nội dung này hiện không khả dụng",
+        "trang này không hiển thị", "nội dung không khả dụng",
+    ],
+    "JOIN_GROUP_PATTERNS": ["join group", "tham gia nhóm"],
+
+    "ACCOUNTS": {
+        "acc1": {}, "acc2": {}, "acc3": {},
+    },
+}
+
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+
+_lock = threading.Lock()
+_cfg = copy.deepcopy(DEFAULTS)
+
+
+def load():
+    global _cfg
+    cfg = copy.deepcopy(DEFAULTS)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                user = json.load(f)
+            for k, v in user.items():
+                if k == "HEALTH_CHECK_DEFAULT" and isinstance(v, dict):
+                    cfg[k].update(v)
+                else:
+                    cfg[k] = v
+        except Exception as e:
+            print(f"config.json lỗi, dùng mặc định: {e}")
+    with _lock:
+        _cfg = cfg
+    return cfg
+
+
+def save():
+    with _lock:
+        data = copy.deepcopy(_cfg)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def get(key):
+    with _lock:
+        return _cfg[key]
+
+
+def set_value(key, value):
+    with _lock:
+        _cfg[key] = value
+    save()
+
+
+def accounts() -> list[str]:
+    with _lock:
+        return list(_cfg["ACCOUNTS"].keys())
+
+
+def account_raw(acc: str) -> dict:
+    with _lock:
+        return copy.deepcopy(_cfg["ACCOUNTS"].get(acc, {}))
+
+
+def health_config(acc: str) -> dict:
+    with _lock:
+        hc = copy.deepcopy(_cfg["HEALTH_CHECK_DEFAULT"])
+        override = _cfg["ACCOUNTS"].get(acc, {})
+    for k in hc:
+        if k in override:
+            hc[k] = override[k]
+    return hc
+
+
+def update_account(acc: str, values: dict):
+    with _lock:
+        _cfg["ACCOUNTS"].setdefault(acc, {}).update(values)
+    save()
+
+
+def add_account(acc: str, profile_url: str = ""):
+    if not ACCOUNT_ID_RE.match(acc):
+        raise ValueError("account_id chỉ gồm chữ, số, _ và -, tối đa 32 ký tự")
+    with _lock:
+        if acc in _cfg["ACCOUNTS"]:
+            raise ValueError(f"{acc} đã tồn tại")
+        _cfg["ACCOUNTS"][acc] = {"profile_url": profile_url} if profile_url else {}
+    save()
+
+
+def remove_account(acc: str):
+    with _lock:
+        _cfg["ACCOUNTS"].pop(acc, None)
+    save()

@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>FB Comment Tool</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --line:#e3e5e8; --text:#1c1e21; --muted:#65676b;
+          --green:#2e9d4f; --yellow:#d69e00; --red:#d93025; --blue:#1877f2; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:8px; padding:10px 18px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  header h1 { font-size:16px; margin:0 auto 0 0; }
+  main { max-width:1200px; margin:0 auto; padding:14px; display:grid; gap:14px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  section h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 10px; }
+  button { font:inherit; border:1px solid var(--line); background:#fff; border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button:hover { background:#f0f2f5; }
+  button.primary { background:var(--blue); color:#fff; border-color:var(--blue); }
+  button.danger { color:var(--red); }
+  button:disabled { opacity:.5; cursor:default; }
+  input, select, textarea { font:inherit; border:1px solid var(--line); border-radius:6px; padding:6px 8px; width:100%; }
+  textarea { min-height:90px; resize:vertical; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; vertical-align:middle; }
+  .g { background:var(--green); } .y { background:var(--yellow); } .r { background:var(--red); } .n { background:#bbb; }
+  table { width:100%; border-collapse:collapse; }
+  td, th { padding:6px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  .muted { color:var(--muted); font-size:12px; }
+  .warn { color:var(--yellow); } .err { color:var(--red); }
+  .row-uncertain { background:#fff8e1; }
+  .banner { background:#fdecea; color:var(--red); border:1px solid #f5c2c0; border-radius:8px; padding:8px 12px; }
+  .banner:empty { display:none; }
+  .form { display:grid; grid-template-columns: 160px 1fr; gap:8px; align-items:start; }
+  .actions { display:flex; gap:6px; flex-wrap:wrap; }
+  #log { font:12px/1.5 Consolas, monospace; max-height:320px; overflow:auto; background:#fafbfc; border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  #log .l-warn { color:#9a6b00; } #log .l-error { color:var(--red); }
+  dialog { border:1px solid var(--line); border-radius:10px; padding:16px; max-width:900px; width:90vw; }
+  dialog img { max-width:100%; border:1px solid var(--line); }
+  .text-cell { max-width:320px; white-space:pre-wrap; word-break:break-word; }
+  .toast { position:fixed; right:16px; bottom:16px; background:#323232; color:#fff; padding:10px 14px; border-radius:8px; opacity:0; transition:.2s; max-width:420px; }
+  .toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FB Comment Tool</h1>
+  <button onclick="addAccount()">+ Thêm acc</button>
+  <button onclick="post('/api/system/open-data-dir')">Mở thư mục dữ liệu</button>
+  <button onclick="exportData()">Export data</button>
+  <button class="danger" onclick="quitApp()">Quit</button>
+</header>
+<main>
+  <div id="banner" class="banner"></div>
+
+  <section>
+    <h2>Tài khoản</h2>
+    <table><thead><tr><th>Acc</th><th>Trạng thái</th><th>Health check</th><th>Check chéo</th><th>Queue</th><th></th></tr></thead>
+      <tbody id="accounts"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Gửi comment</h2>
+    <div class="form">
+      <label>Tài khoản</label><select id="f-acc"></select>
+      <label>Link bài viết</label><input id="f-url" placeholder="https://www.facebook.com/groups/.../posts/...">
+      <label>Nội dung</label><textarea id="f-text" placeholder="Dán comment đã viết sẵn"></textarea>
+      <span></span><div><button class="primary" id="f-send" onclick="sendJob()">Gửi</button></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Jobs</h2>
+    <table><thead><tr><th>#</th><th>Acc</th><th>Trạng thái</th><th>Visibility</th><th>Nội dung</th><th>Lỗi / bước</th><th></th></tr></thead>
+      <tbody id="jobs"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Event log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<dialog id="dlg"><div id="dlg-body"></div><p style="text-align:right"><button onclick="dlg.close()">Đóng</button></p></dialog>
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const dlg = $('#dlg');
+let lastEventId = 0;
+
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 4000); }
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined });
+  let data = null; try { data = await r.json(); } catch {}
+  if (!r.ok) { const e = new Error(data?.message || r.statusText); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+const post = (u, b) => api('POST', u, b).then(() => refresh()).catch(e => toast(e.message));
+
+function ago(ts) {
+  if (!ts) return '—';
+  const d = (Date.now() - new Date(ts.replace(' ', 'T'))) / 60000;
+  if (d < 0) { const m = -d; return m < 60 ? `${Math.round(m)} phút nữa` : `${(m/60).toFixed(1)} giờ nữa`; }
+  return d < 1 ? 'vừa xong' : d < 60 ? `${Math.round(d)} phút trước` : d < 1440 ? `${(d/60).toFixed(1)} giờ trước` : `${Math.round(d/1440)} ngày trước`;
+}
+const STATUS_COLOR = { healthy:'g', unknown:'y', checking:'y' };
+const shotLink = f => f ? `<a href="#" onclick="showImg('${esc(f)}');return false">[ảnh]</a>` : '';
+function showImg(f) { $('#dlg-body').innerHTML = `<img src="/screenshots/${encodeURIComponent(f)}">`; dlg.showModal(); }
+
+// ---------------------------------------------------------------- accounts
+async function loadAccounts() {
+  const accs = await api('GET', '/api/accounts/status');
+  const sel = $('#f-acc'), cur = sel.value;
+  sel.innerHTML = accs.map(a => `<option value="${esc(a.account)}" ${a.disabled || ['restricted','group_restricted','checkpoint','logged_out','no_profile'].includes(a.status) ? 'disabled' : ''}>${esc(a.account)} (${esc(a.status)})</option>`).join('');
+  if (cur) sel.value = cur;
+  const banners = [];
+  $('#accounts').innerHTML = accs.map(a => {
+    const color = a.disabled ? 'r' : (STATUS_COLOR[a.status] || 'r');
+    const needFix = ['checkpoint', 'logged_out', 'no_profile'].includes(a.status);
+    if (color === 'r') banners.push(`${a.account}: ${a.status}${a.disabled ? ' (đã tắt browser)' : ''}`);
+    const ev = a.evidence_text ? `<div class="muted">⚠ "${esc(a.evidence_text.slice(0, 90))}"</div>` : '';
+    const le = a.last_error ? `<div class="muted err">${esc(a.last_error)}</div>` : '';
+    const cc = a.cross_check_summary ? `<span class="${a.cross_check_warnings ? (a.cross_check_warnings >= 2 ? 'err' : 'warn') : ''}">${esc(a.cross_check_summary)}</span>` : '<span class="muted">—</span>';
+    const btns = [];
+    if (!a.disabled) btns.push(`<button onclick="post('/api/accounts/${a.account}/check')">Check</button>`);
+    if (needFix) btns.push(`<button class="primary" ${a.login_window_open ? 'disabled' : ''} onclick="post('/api/accounts/${a.account}/fix')">Fix</button>`);
+    else if (a.disabled) btns.push(`<button class="primary" onclick="post('/api/accounts/${a.account}/enable')">Bật lại</button>`);
+    if (a.evidence_screenshot) btns.push(`<button onclick="showImg('${esc(a.evidence_screenshot)}')">View</button>`);
+    btns.push(`<button onclick="showHistory('${a.account}')">Lịch sử</button>`, `<button onclick="settings('${a.account}')">⚙</button>`);
+    return `<tr>
+      <td><b>${esc(a.account)}</b>${a.browser_running ? '' : '<div class="muted">browser tắt</div>'}</td>
+      <td><span class="dot ${color}"></span>${esc(a.status)}${a.disabled ? ' · tắt' : ''}<div class="muted">từ ${esc(a.status_since || '—')}</div>${ev}${le}</td>
+      <td>check ${ago(a.last_checked)}<div class="muted">lần tới ${a.health_config.enabled ? ago(a.next_check_at) : 'tắt'}</div></td>
+      <td>${cc}</td>
+      <td>${a.queued} chờ${a.busy ? ' · đang chạy' : ''}</td>
+      <td><div class="actions">${btns.join('')}</div></td></tr>`;
+  }).join('');
+  $('#banner').textContent = banners.length ? '⚠ ' + banners.join(' · ') : '';
+}
+
+async function showHistory(acc) {
+  const [h, c] = await Promise.all([api('GET', `/api/accounts/${acc}/health-history?limit=50`), api('GET', `/api/accounts/${acc}/cross-history`)]);
+  $('#dlg-body').innerHTML = `<h3>Health check — ${esc(acc)}</h3><table><tr><th>Lúc</th><th>Trigger</th><th>Kết quả</th><th>Bước</th><th>Evidence</th></tr>
+    ${h.map(r => `<tr><td>${esc(r.started_at)}</td><td>${esc(r.trigger)}</td><td>${esc(r.result)}</td><td>${esc(r.step_failed || '')}</td><td>${esc((r.evidence_text||'').slice(0,100))} ${shotLink(r.screenshot)}</td></tr>`).join('')}</table>
+    <h3>Check chéo</h3><table><tr><th>Lúc</th><th>Checker → target</th><th>Profile</th><th>Comment</th></tr>
+    ${c.map(r => `<tr><td>${esc(r.created_at)}</td><td>${esc(r.checker)} → ${esc(r.target)}</td><td>${esc(r.profile_result)}</td><td>${esc(r.comment_result)} ${shotLink(r.screenshot)}</td></tr>`).join('')}</table>`;
+  dlg.showModal();
+}
+
+async function settings(acc) {
+  const a = (await api('GET', '/api/accounts/status')).find(x => x.account === acc);
+  const hc = a.health_config;
+  const ck = s => hc.steps.includes(s) ? 'checked' : '';
+  $('#dlg-body').innerHTML = `<h3>Cấu hình — ${esc(acc)}</h3><div class="form">
+    <label>Bật health check tự động</label><input type="checkbox" id="s-en" ${hc.enabled ? 'checked' : ''} style="width:auto">
+    <label>Chu kỳ (phút)</label><input type="number" id="s-int" value="${hc.interval_minutes}" min="30">
+    <label>Check trước job nếu cũ hơn (phút)</label><input type="number" id="s-pre" value="${hc.check_before_job_if_older_than_minutes}">
+    <label>Bước check định kỳ</label><div><label><input type="checkbox" id="s-me" ${ck('me')} style="width:auto"> me</label>
+      <label><input type="checkbox" id="s-sup" ${ck('support')} style="width:auto"> support</label>
+      <label><input type="checkbox" id="s-grp" ${ck('groups_feed')} style="width:auto"> groups_feed</label></div>
+    <label>profile_url (check chéo)</label><input id="s-url" value="${esc(a.profile_url)}" placeholder="https://www.facebook.com/<id>">
+    <span></span><div class="actions"><button class="primary" onclick="saveSettings('${acc}')">Lưu</button>
+      <button class="danger" onclick="removeAccount('${acc}')">Xóa acc khỏi tool</button></div></div>`;
+  dlg.showModal();
+}
+async function saveSettings(acc) {
+  const steps = [['s-me','me'],['s-sup','support'],['s-grp','groups_feed']].filter(([id]) => $('#'+id).checked).map(([,s]) => s);
+  try {
+    await api('PUT', `/api/accounts/${acc}/health-config`, { enabled: $('#s-en').checked, interval_minutes: +$('#s-int').value,
+      check_before_job_if_older_than_minutes: +$('#s-pre').value, steps, profile_url: $('#s-url').value.trim() });
+    dlg.close(); toast('Đã lưu'); refresh();
+  } catch (e) { toast(e.message); }
+}
+async function addAccount() {
+  const id = prompt('account_id (chữ, số, _ -). Không đổi được về sau vì là tên thư mục profile:');
+  if (!id) return;
+  const url = prompt('profile_url của acc (dùng cho check chéo, có thể bỏ trống):') || '';
+  try { await api('POST', '/api/accounts', { account: id, profile_url: url }); toast(`Đã thêm ${id} — bấm Fix để đăng nhập`); refresh(); }
+  catch (e) { toast(e.message); }
+}
+async function removeAccount(acc) {
+  if (!confirm(`Xóa ${acc} khỏi tool? Job đang chờ sẽ bị hủy.`)) return;
+  const keep = confirm('Giữ lại thư mục profile (session đăng nhập)?\nOK = giữ, Cancel = xóa luôn');
+  try { await api('DELETE', `/api/accounts/${acc}?confirm=true&keep_profile=${keep}`); dlg.close(); refresh(); }
+  catch (e) { toast(e.message); }
+}
+
+// ---------------------------------------------------------------- jobs
+async function sendJob(force = false) {
+  const body = { account: $('#f-acc').value, post_url: $('#f-url').value.trim(), comment_text: $('#f-text').value, force };
+  if (!body.account) return toast('Chưa chọn acc');
+  $('#f-send').disabled = true;
+  try {
+    const r = await api('POST', '/api/jobs', body);
+    toast(`Đã tạo job #${r.id}`); $('#f-url').value = ''; $('#f-text').value = ''; refresh();
+  } catch (e) {
+    if (e.data?.code === 'duplicate' && confirm(e.data.message + '\n\nVẫn gửi?')) { $('#f-send').disabled = false; return sendJob(true); }
+    toast(e.message);
+  } finally { $('#f-send').disabled = false; }
+}
+async function resend(id, uncertain) {
+  if (uncertain && !confirm('Job này ĐÃ SUBMIT nhưng chưa xác nhận được.\nCó thể bị trùng comment. Bạn đã tự kiểm tra bài viết chưa?\n\nOK = vẫn gửi lại')) return;
+  try { const r = await api('POST', `/api/jobs/${id}/resend?confirm=${!!uncertain}`); toast(`Đã tạo job #${r.id}`); refresh(); }
+  catch (e) { toast(e.message); }
+}
+const VIS = { visible:'<span class="dot g"></span>visible', hidden:'<span class="dot r"></span>hidden <span class="err">⚠ ghosting</span>',
+              unverified:'<span class="dot y"></span>unverified', pending:'<span class="dot n"></span>pending' };
+async function loadJobs() {
+  const jobs = await api('GET', '/api/jobs?limit=100');
+  $('#jobs').innerHTML = jobs.map(j => {
+    const btns = [];
+    if (j.status === 'queued') btns.push(`<button onclick="post('/api/jobs/${j.id}/cancel')">Hủy</button>`);
+    if (j.status === 'uncertain') btns.push(`<button onclick="window.open('${esc(j.post_url)}')">Mở bài viết</button>`,
+      `<button onclick="post('/api/jobs/${j.id}/mark-done')">Đánh dấu đã đăng</button>`, `<button onclick="resend(${j.id}, true)">Gửi lại</button>`);
+    if (['failed', 'cancelled'].includes(j.status)) btns.push(`<button onclick="resend(${j.id}, false)">Gửi lại</button>`);
+    const st = j.status === 'uncertain' ? `<span class="warn">uncertain</span><div class="muted">Đã submit nhưng chưa xác nhận được</div>` : esc(j.status);
+    const info = j.status === 'running' ? `<span class="muted">${esc(j.step || '')}</span>` : `<span class="${j.status === 'failed' ? 'err' : 'muted'}">${esc(j.error || '')}</span>`;
+    const link = j.comment_permalink ? ` <a href="${esc(j.comment_permalink)}" target="_blank">[comment]</a>` : '';
+    return `<tr class="${j.status === 'uncertain' ? 'row-uncertain' : ''}">
+      <td>#${j.id}<div class="muted">${esc(j.created_at.slice(11, 16))}</div></td><td>${esc(j.account)}</td><td>${st}${j.attempts ? `<div class="muted">retry ${j.attempts}</div>` : ''}</td>
+      <td>${j.status === 'done' || j.status === 'uncertain' ? (VIS[j.visibility] || esc(j.visibility)) + (j.visibility_checked_by ? `<div class="muted">bởi ${esc(j.visibility_checked_by)}</div>` : '') : '—'}</td>
+      <td class="text-cell"><a href="${esc(j.post_url)}" target="_blank">[bài]</a>${link} ${esc(j.comment_text.slice(0, 140))}</td>
+      <td>${info} ${shotLink(j.screenshot)}</td><td><div class="actions">${btns.join('')}</div></td></tr>`;
+  }).join('');
+}
+
+// ---------------------------------------------------------------- events (long-poll)
+function appendEvents(rows) {
+  const log = $('#log');
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
+  for (const e of rows) {
+    lastEventId = Math.max(lastEventId, e.id);
+    const who = [e.account, e.job_id ? `job #${e.job_id}` : ''].filter(Boolean).join(' ');
+    const div = document.createElement('div');
+    div.className = 'l-' + e.level;
+    div.innerHTML = `[${esc(e.created_at.slice(11, 16))}] ${esc(who)}${who ? ' ' : ''}${esc(e.message)} ${shotLink(e.screenshot)}`;
+    log.appendChild(div);
+  }
+  while (log.children.length > 500) log.removeChild(log.firstChild);
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+async function pollEvents() {
+  try { appendEvents(await api('GET', '/api/events?since=0')); } catch {}
+  while (true) {
+    try {
+      const rows = await api('GET', `/api/events?since=${lastEventId}`);
+      if (rows.length) { appendEvents(rows); refresh(); }
+    } catch { await new Promise(r => setTimeout(r, 3000)); }
+  }
+}
+
+// ---------------------------------------------------------------- system
+async function exportData() { try { const r = await api('POST', '/api/system/export'); toast('Đã export: ' + r.path); } catch (e) { toast(e.message); } }
+async function quitApp() { if (confirm('Tắt tool? Task đang chạy sẽ được chạy nốt (tối đa 90 giây).')) { await api('POST', '/api/system/quit').catch(() => {}); toast('Đang tắt...'); } }
+
+let refreshing = false;
+async function refresh() { if (refreshing) return; refreshing = true; try { await Promise.all([loadAccounts(), loadJobs()]); } catch {} refreshing = false; }
+refresh(); setInterval(refresh, 10000); pollEvents();
+</script>
+</body>
+</html>
