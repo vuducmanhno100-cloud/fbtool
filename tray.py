@@ -1,4 +1,4 @@
-"""System tray (pystray): đóng tab dashboard thì tool vẫn chạy nền."""
+"""System tray: đóng tab dashboard thì tool vẫn chạy nền."""
 import threading
 import webbrowser
 
@@ -9,9 +9,8 @@ _icon = None
 
 def _make_image():
     from PIL import Image, ImageDraw
-    ico = config.resource_path("app.ico")
     try:
-        return Image.open(ico)
+        return Image.open(config.resource_path("app.ico"))
     except Exception:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)

@@ -1,13 +1,15 @@
-"""SQLite: jobs, accounts_status, events, health_checks, cross_checks (mục 7, 13, 16).
-DB là nguồn sự thật; queue trong RAM chỉ chứa job_id (15.8)."""
+"""SQLite là nguồn sự thật; queue trong RAM chỉ chứa job_id.
+DB mẫu (seed.db, đã tạo sẵn schema) được nhúng trong EXE và chép ra APPDATA lần đầu chạy.
+DB làm việc phải nằm ngoài EXE vì file trong EXE --onefile là bản tạm, mất khi thoát."""
+import os
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta
 
 import config
 
-_conn: sqlite3.Connection | None = None
-_lock = threading.RLock()
+SCHEMA_VERSION = 1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -19,7 +21,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     submit_attempted_at TIMESTAMP,
     comment_permalink TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
-    not_before TIMESTAMP,                    -- retry: không chạy trước thời điểm này
+    not_before TIMESTAMP,
     visibility TEXT NOT NULL DEFAULT 'pending',
     visibility_checked_by TEXT,
     error TEXT,
@@ -35,7 +37,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, account);
 CREATE TABLE IF NOT EXISTS accounts_status (
     account TEXT PRIMARY KEY,
     status TEXT NOT NULL DEFAULT 'unknown',
-    disabled INTEGER NOT NULL DEFAULT 0,     -- 1 = đã tắt browser (16.1), chờ user bật lại
+    disabled INTEGER NOT NULL DEFAULT 0,
     status_since TIMESTAMP,
     last_checked TIMESTAMP,
     next_check_at TIMESTAMP,
@@ -72,6 +74,16 @@ CREATE TABLE IF NOT EXISTS cross_checks (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
+# Migration theo PRAGMA user_version: MIGRATIONS[n] nâng DB từ version n lên n+1.
+MIGRATIONS: dict[int, str] = {}
+
+_conn: sqlite3.Connection | None = None
+_lock = threading.RLock()
+
+
+class DBClosed(RuntimeError):
+    pass
+
 
 def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -82,16 +94,47 @@ def ts(dt: datetime) -> str:
 
 
 def parse(s: str | None) -> datetime | None:
-    return datetime.strptime(s, "%Y-%m-%d %H:%M:%S") if s else None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S") if s else None
+    except ValueError:
+        return None
+
+
+def _apply_schema(conn: sqlite3.Connection):
+    conn.executescript(SCHEMA)
+    ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    while ver < SCHEMA_VERSION:
+        if ver in MIGRATIONS:
+            conn.executescript(MIGRATIONS[ver])
+        ver += 1
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def build_seed(path: str):
+    """Gọi lúc build (build.bat) để tạo seed.db nhúng vào EXE."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if os.path.exists(path):
+        os.remove(path)
+    conn = sqlite3.connect(path)
+    _apply_schema(conn)
+    conn.commit()
+    conn.execute("VACUUM")
+    conn.close()
 
 
 def init():
     global _conn
-    _conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None)
-    _conn.row_factory = sqlite3.Row
-    _conn.execute("PRAGMA journal_mode=WAL")
-    _conn.execute("PRAGMA synchronous=NORMAL")
-    _conn.executescript(SCHEMA)
+    if not os.path.exists(config.DB_PATH):
+        seed = config.resource_path("seed.db")
+        if os.path.exists(seed):
+            shutil.copyfile(seed, config.DB_PATH)
+    conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    _apply_schema(conn)
+    with _lock:
+        _conn = conn
 
 
 def close():
@@ -102,9 +145,15 @@ def close():
             _conn = None
 
 
+def _c() -> sqlite3.Connection:
+    if _conn is None:
+        raise DBClosed("database chưa mở hoặc đã đóng")
+    return _conn
+
+
 def q(sql, params=()):
     with _lock:
-        return [dict(r) for r in _conn.execute(sql, params).fetchall()]
+        return [dict(r) for r in _c().execute(sql, params).fetchall()]
 
 
 def q1(sql, params=()):
@@ -113,10 +162,28 @@ def q1(sql, params=()):
 
 
 def x(sql, params=()):
-    """Execute + commit ngay (autocommit). Trả về lastrowid / rowcount."""
+    """Execute (autocommit). INSERT trả lastrowid, còn lại trả rowcount."""
     with _lock:
-        cur = _conn.execute(sql, params)
+        cur = _c().execute(sql, params)
         return cur.lastrowid if sql.lstrip().upper().startswith("INSERT") else cur.rowcount
+
+
+def backup_to(path: str):
+    """Bản sao nhất quán (gồm cả phần còn trong WAL) cho Export."""
+    dst = sqlite3.connect(path)
+    try:
+        with _lock:
+            _c().backup(dst)
+    finally:
+        dst.close()
+
+
+def prune(event_days: int, history_days: int = 90):
+    t_ev = ts(datetime.now() - timedelta(days=event_days))
+    t_hist = ts(datetime.now() - timedelta(days=history_days))
+    x("DELETE FROM events WHERE created_at < ?", (t_ev,))
+    x("DELETE FROM health_checks WHERE started_at < ?", (t_hist,))
+    x("DELETE FROM cross_checks WHERE created_at < ?", (t_hist,))
 
 
 # ---------------------------------------------------------------- meta
@@ -148,7 +215,7 @@ def update_job(job_id, **fields):
 
 
 def cancel_job(job_id, reason) -> bool:
-    # AND status='queued' → không hủy nhầm job vừa chuyển sang running (15.8)
+    # chỉ hủy job còn queued, không đụng job vừa chuyển sang running
     return x("UPDATE jobs SET status='cancelled', error=?, finished_at=? WHERE id=? AND status='queued'",
              (reason, now(), job_id)) > 0
 
@@ -165,7 +232,9 @@ def find_duplicate(account, post_url, window_minutes):
                  ORDER BY id DESC LIMIT 1""", (account, post_url, since))
 
 
-def count_queued(account) -> int:
+def count_queued(account=None) -> int:
+    if account is None:
+        return q1("SELECT COUNT(*) c FROM jobs WHERE status IN ('queued','running')")["c"]
     return q1("SELECT COUNT(*) c FROM jobs WHERE account=? AND status='queued'", (account,))["c"]
 
 
@@ -178,10 +247,13 @@ def queued_ready(account, limit):
 def list_jobs(limit=100, account=None, status=None):
     sql, p = "SELECT * FROM jobs WHERE 1=1", []
     if account:
-        sql += " AND account=?"; p.append(account)
+        sql += " AND account=?"
+        p.append(account)
     if status:
-        sql += " AND status=?"; p.append(status)
-    sql += " ORDER BY id DESC LIMIT ?"; p.append(limit)
+        sql += " AND status=?"
+        p.append(status)
+    sql += " ORDER BY id DESC LIMIT ?"
+    p.append(limit)
     return q(sql, p)
 
 
@@ -191,16 +263,25 @@ def latest_done_job(account, hours=24):
                  ORDER BY id DESC LIMIT 1""", (account, since))
 
 
-def recover_jobs():
-    """15.1 — chạy lúc startup, trước khi start worker."""
+def close_running_jobs(account=None, reason="interrupted by restart") -> tuple[int, int]:
+    """Job đang running bị ngắt: chưa submit → failed (gửi lại an toàn), đã submit → uncertain."""
     t = now()
-    failed = x("""UPDATE jobs SET status='failed', error='interrupted by restart', finished_at=?
-                  WHERE status='running' AND submit_attempted_at IS NULL""", (t,))
-    uncertain = x("""UPDATE jobs SET status='uncertain', error='interrupted after submit', finished_at=?
-                     WHERE status='running' AND submit_attempted_at IS NOT NULL""", (t,))
-    queued = q("SELECT id, account FROM jobs WHERE status='queued' ORDER BY created_at, id")
-    # visibility đang pending của job đã xong mà chưa check → để unverified thay vì treo mãi
-    x("UPDATE jobs SET visibility='unverified' WHERE status='done' AND visibility='pending'")
+    where, p = "status='running'", []
+    if account:
+        where += " AND account=?"
+        p.append(account)
+    failed = x(f"UPDATE jobs SET status='failed', error=?, finished_at=?, step=NULL, visibility='unverified' "
+               f"WHERE {where} AND submit_attempted_at IS NULL", (f"{reason} (chưa submit)", t, *p))
+    uncertain = x(f"UPDATE jobs SET status='uncertain', error=?, finished_at=?, step=NULL "
+                  f"WHERE {where} AND submit_attempted_at IS NOT NULL", (f"{reason} (sau submit)", t, *p))
+    return failed, uncertain
+
+
+def recover_jobs():
+    """Chạy lúc khởi động, trước khi start worker."""
+    failed, uncertain = close_running_jobs()
+    queued = q1("SELECT COUNT(*) c FROM jobs WHERE status='queued'")["c"]
+    x("UPDATE jobs SET visibility='unverified' WHERE status IN ('done','uncertain') AND visibility='pending'")
     return failed, uncertain, queued
 
 
@@ -215,16 +296,12 @@ def get_acc(account):
     return q1("SELECT * FROM accounts_status WHERE account=?", (account,))
 
 
-def get_acc_status(account) -> str:
-    return get_acc(account)["status"]
-
-
 def update_acc(account, **fields):
+    if not fields:
+        return
     ensure_account_row(account)
-    if "status" in fields:
-        cur = get_acc(account)
-        if cur["status"] != fields["status"]:
-            fields["status_since"] = now()
+    if "status" in fields and get_acc(account)["status"] != fields["status"]:
+        fields["status_since"] = now()
     cols = ", ".join(f"{k}=?" for k in fields)
     x(f"UPDATE accounts_status SET {cols} WHERE account=?", (*fields.values(), account))
 
@@ -237,7 +314,7 @@ def delete_account_rows(account):
     x("DELETE FROM accounts_status WHERE account=?", (account,))
 
 
-# ---------------------------------------------------------------- history tables
+# ---------------------------------------------------------------- history
 def add_health_check(**f):
     return x("""INSERT INTO health_checks(account,trigger,result,step_failed,evidence_text,screenshot,
                 started_at,finished_at) VALUES(?,?,?,?,?,?,?,?)""",

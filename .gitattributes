@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# File .bat bắt buộc CRLF (LF làm call :label / goto chạy sai)
+*.bat text eol=crlf

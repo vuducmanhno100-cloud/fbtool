@@ -1,5 +1,6 @@
-"""Cấu hình chung + per-account. Giá trị mặc định ở đây, override trong
-%APPDATA%\\FBCommentTool\\config.json (dashboard ghi vào file này)."""
+"""Cấu hình chung + per-account.
+Mặc định ở đây; %APPDATA%\\FBCommentTool\\config.json chỉ lưu phần khác mặc định,
+nên bản mới đổi mặc định (pattern, timeout...) vẫn có hiệu lực với config cũ."""
 import copy
 import json
 import os
@@ -9,32 +10,40 @@ import threading
 
 APP_NAME = "FBCommentTool"
 
-# ---------------------------------------------------------------- paths (mục 5)
-# __file__ KHÔNG dùng cho data (PyInstaller --onefile extract ra temp)
+# Dữ liệu luôn ở APPDATA: EXE --onefile giải nén ra thư mục tạm và bị xóa khi thoát.
 if os.environ.get("APPDATA"):
     DATA_DIR = os.path.join(os.environ["APPDATA"], APP_NAME)
-else:  # chạy dev trên Linux/macOS
+else:
     DATA_DIR = os.path.join(os.path.expanduser("~"), "." + APP_NAME)
 
 DB_PATH = os.path.join(DATA_DIR, "fb_tool.db")
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
 SCREENSHOTS_DIR = os.path.join(DATA_DIR, "screenshots")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
+UPDATE_DIR = os.path.join(DATA_DIR, "update")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+LOCK_PATH = os.path.join(DATA_DIR, "app.lock")
+
+FROZEN = getattr(sys, "frozen", False)
+
+# Trạng thái chặn job; không cho chỉnh trong config vì là logic của tool.
+NEED_FIX_STATUSES = ("checkpoint", "logged_out", "no_profile", "duplicate")
+BLOCK_STATUSES = ("restricted", "group_restricted") + NEED_FIX_STATUSES
+
+ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 
 
 def resource_path(rel: str) -> str:
-    """Đường dẫn tới file bundled (static/...) — chạy được cả dev lẫn EXE."""
+    """File đóng gói kèm (static/, seed.db) — chạy được cả dev lẫn EXE."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, rel)
 
 
 def ensure_dirs():
-    for d in (DATA_DIR, PROFILES_DIR, SCREENSHOTS_DIR, LOG_DIR):
+    for d in (DATA_DIR, PROFILES_DIR, SCREENSHOTS_DIR, LOG_DIR, UPDATE_DIR):
         os.makedirs(d, exist_ok=True)
 
 
-# ---------------------------------------------------------------- defaults (mục 8, 13, 15, 16)
 DEFAULTS = {
     "HOST": "127.0.0.1",
     "PORT": 8765,
@@ -45,7 +54,6 @@ DEFAULTS = {
     "ELEMENT_TIMEOUT_SECONDS": 20,
     "PAGE_LOAD_TIMEOUT_SECONDS": 45,
     "RECHECK_VISIBILITY_MINUTES": 10,
-    "BLOCK_JOB_STATUSES": ["restricted", "group_restricted", "checkpoint", "logged_out", "no_profile"],
     "AUTO_START_HEALTH_CHECK": True,
     "AUTO_CLOSE_BROWSER_ON_BLOCK": True,
 
@@ -61,6 +69,13 @@ DEFAULTS = {
 
     "CROSS_CHECK_ENABLED": True,
     "CROSS_CHECK_INTERVAL_MINUTES": 1440,
+
+    "SCREENSHOT_KEEP_DAYS": 14,
+    "EVENT_KEEP_DAYS": 30,
+
+    "AUTO_UPDATE": True,
+    "UPDATE_CHECK_HOURS": 6,
+    "UPDATE_REPO": "vuducmanhno100-cloud/fbtool",
 
     "HEALTH_CHECK_DEFAULT": {
         "enabled": True,
@@ -88,14 +103,12 @@ DEFAULTS = {
     ],
     "JOIN_GROUP_PATTERNS": ["join group", "tham gia nhóm"],
 
-    "ACCOUNTS": {
-        "acc1": {}, "acc2": {}, "acc3": {},
-    },
+    "ACCOUNTS": {"acc1": {}, "acc2": {}, "acc3": {}},
 }
 
-ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+HEALTH_STEPS = ("me", "support", "groups_feed")
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _cfg = copy.deepcopy(DEFAULTS)
 
 
@@ -107,6 +120,8 @@ def load():
             with open(CONFIG_PATH, encoding="utf-8") as f:
                 user = json.load(f)
             for k, v in user.items():
+                if k not in DEFAULTS:
+                    continue  # key cũ đã bỏ
                 if k == "HEALTH_CHECK_DEFAULT" and isinstance(v, dict):
                     cfg[k].update(v)
                 else:
@@ -120,22 +135,17 @@ def load():
 
 def save():
     with _lock:
-        data = copy.deepcopy(_cfg)
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CONFIG_PATH)
+        data = {k: copy.deepcopy(v) for k, v in _cfg.items()
+                if k == "ACCOUNTS" or v != DEFAULTS.get(k)}
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
 
 
 def get(key):
     with _lock:
-        return _cfg[key]
-
-
-def set_value(key, value):
-    with _lock:
-        _cfg[key] = value
-    save()
+        return copy.deepcopy(_cfg[key])
 
 
 def accounts() -> list[str]:
@@ -152,16 +162,16 @@ def health_config(acc: str) -> dict:
     with _lock:
         hc = copy.deepcopy(_cfg["HEALTH_CHECK_DEFAULT"])
         override = _cfg["ACCOUNTS"].get(acc, {})
-    for k in hc:
-        if k in override:
-            hc[k] = override[k]
+        for k in hc:
+            if k in override:
+                hc[k] = copy.deepcopy(override[k])
     return hc
 
 
 def update_account(acc: str, values: dict):
     with _lock:
         _cfg["ACCOUNTS"].setdefault(acc, {}).update(values)
-    save()
+        save()
 
 
 def add_account(acc: str, profile_url: str = ""):
@@ -171,10 +181,10 @@ def add_account(acc: str, profile_url: str = ""):
         if acc in _cfg["ACCOUNTS"]:
             raise ValueError(f"{acc} đã tồn tại")
         _cfg["ACCOUNTS"][acc] = {"profile_url": profile_url} if profile_url else {}
-    save()
+        save()
 
 
 def remove_account(acc: str):
     with _lock:
         _cfg["ACCOUNTS"].pop(acc, None)
-    save()
+        save()

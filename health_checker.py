@@ -1,4 +1,4 @@
-"""Health check từng account (mục 3, 13, 16.2). Gọi khi đang giữ page_lock[acc]."""
+"""Health check từng account. Gọi khi đang giữ page_lock của acc đó."""
 import time
 from datetime import datetime, timedelta
 
@@ -15,12 +15,12 @@ STEP_URLS = {
 
 
 async def _check_steps(mgr, acc, steps):
-    """Trả về (result, step_failed, evidence, screenshot)."""
+    """Trả (result, step_failed, evidence, screenshot)."""
     page = await mgr.browser.new_page(acc)
     try:
-        for i, step in enumerate(steps):
+        for step in steps:
             await fb.goto(page, STEP_URLS[step])
-            await mgr._step_pause_plain()
+            await mgr.step_pause()
             kind = fb.url_kind(page.url)
             if kind:  # logged_out / checkpoint — tín hiệu chắc chắn
                 return kind, step, page.url, await fb.screenshot(page, f"{acc}_health_{kind}")
@@ -41,6 +41,8 @@ async def _check_steps(mgr, acc, steps):
 
 
 async def run(mgr, acc, trigger, steps, reschedule=True):
+    if acc not in mgr.rt:
+        return "unknown"
     st = db.get_acc(acc)
     if not mgr.browser.is_running(acc):
         if st["disabled"] or not mgr.browser.profile_exists(acc):
@@ -48,7 +50,8 @@ async def run(mgr, acc, trigger, steps, reschedule=True):
         try:
             await mgr.browser.start_account(acc)
         except Exception as e:
-            db.update_acc(acc, status="unknown", last_error=f"browser_crash: {e}")
+            db.update_acc(acc, status="unknown", last_error=f"browser_crash: {e}",
+                          next_check_at=db.ts(datetime.now() + timedelta(minutes=config.get("HEALTH_RETRY_MINUTES"))))
             ev.error("system", f"browser_crash: {e}", account=acc)
             return "unknown"
 
@@ -58,22 +61,21 @@ async def run(mgr, acc, trigger, steps, reschedule=True):
     t0 = time.monotonic()
     ev.info("account", f"health check ({trigger}, {'/'.join(steps)})", account=acc)
     retry_min = config.get("HEALTH_RETRY_MINUTES")
-    interval = config.health_config(acc)["interval_minutes"]
     now = datetime.now()
+    nxt = now + timedelta(minutes=config.health_config(acc)["interval_minutes"])
+    error = None
     try:
         result, step_failed, evidence, shot = await _check_steps(mgr, acc, steps)
-        error = None
     except Exception as e:
-        result, step_failed, evidence, shot, error = "unknown", None, None, None, f"{type(e).__name__}: {e}"[:300]
+        result, step_failed, evidence, shot = "unknown", None, None, None
+        error = f"{type(e).__name__}: {e}"[:300]
 
-    dur = int((time.monotonic() - t0) * 1000)
     db.add_health_check(account=acc, trigger=trigger, result=result, step_failed=step_failed,
                         evidence_text=evidence or error, screenshot=shot, started_at=started)
-    common = dict(last_checked=db.now(), last_check_duration_ms=dur)
-    nxt = now + timedelta(minutes=interval)
+    common = dict(last_checked=db.now(), last_check_duration_ms=int((time.monotonic() - t0) * 1000))
 
     if result == "unknown":
-        # lỗi check → không tính restricted, thử lại sớm
+        # lỗi khi check → không tính là bị hạn chế, thử lại sớm
         db.update_acc(acc, status="unknown", last_error=error,
                       next_check_at=db.ts(now + timedelta(minutes=retry_min)), **common)
         ev.warn("account", f"health check lỗi: {error}", account=acc)
@@ -82,43 +84,51 @@ async def run(mgr, acc, trigger, steps, reschedule=True):
     if result in ("logged_out", "checkpoint"):
         db.update_acc(acc, evidence_text=evidence, evidence_screenshot=shot, last_error=None,
                       next_check_at=db.ts(nxt), **common)
-        await mgr.disable_account(acc, result, evidence)  # chốt ngay, tạm dừng lịch tới khi [Fix]
+        await mgr.disable_account(acc, result, evidence)
         return result
 
     if result in ("restricted", "group_restricted"):
         flags = (st["consecutive_flags"] or 0) + 1
         if flags < 2:
-            # nghi vấn lần 1: giữ status cũ, check lại sau 5 phút
-            keep = prev if prev not in ("checking",) else "unknown"
+            # Nghi vấn lần 1: giữ status cũ, hẹn check lại đúng các bước đã phát hiện.
+            # next_check_at đẩy ra 2×retry để scheduler không chen vào check sớm hơn
+            # (trước đây scheduler check lại sau 30s và chốt khóa acc ngay).
+            keep = prev if prev != "checking" else "unknown"
             db.update_acc(acc, status=keep, consecutive_flags=flags, evidence_text=evidence,
-                          evidence_screenshot=shot, last_error=None, **common)
+                          evidence_screenshot=shot, last_error=None,
+                          next_check_at=db.ts(now + timedelta(minutes=retry_min * 2)), **common)
             ev.warn("account", f"nghi vấn {result} (lần 1) — check lại sau {retry_min} phút · \"{evidence[:100]}\"",
                     account=acc, screenshot=shot)
-            # check lại đúng các bước đã phát hiện (không chờ sang ngày hôm sau).
-            # FIX: reschedule=True — nếu recheck trả về healthy thì phải reset next_check_at,
-            # tránh scheduler spam check mỗi 30s vì next_check_at đã qua.
-            recheck_steps = list(dict.fromkeys(["me", step_failed]))
-            mgr._loop.call_later(retry_min * 60, mgr.push_health, acc, "scheduled", recheck_steps, True)
+            mgr.call_later(retry_min * 60, mgr.push_health, acc, "recheck",
+                           list(dict.fromkeys(["me", step_failed])))
             return keep
         db.update_acc(acc, consecutive_flags=flags, evidence_text=evidence, evidence_screenshot=shot,
                       last_error=None, next_check_at=db.ts(nxt), **common)
         await mgr.disable_account(acc, result, evidence)
         return result
 
-    # healthy
-    upd = dict(status="healthy", consecutive_flags=0, last_error=None, evidence_text=None,
-               evidence_screenshot=None, **common)
-    if reschedule:
-        upd["next_check_at"] = db.ts(nxt)
+    uid = None
     try:
-        for c in await mgr.browser.cookies(acc):
-            if c["name"] == "c_user":
-                upd["fb_user_id"] = c["value"]
+        uid = next((c["value"] for c in await mgr.browser.cookies(acc) if c["name"] == "c_user"), None)
     except Exception:
         pass
+    if uid:
+        # chống đăng nhập cùng 1 tài khoản FB vào 2 profile
+        owner = next((o["account"] for o in db.all_acc_status()
+                      if o["account"] != acc and o["fb_user_id"] == uid and o["account"] in config.accounts()), None)
+        if owner:
+            db.update_acc(acc, last_error=f"trùng tài khoản FB với {owner} — đăng nhập acc khác bằng [Fix]",
+                          **common)
+            await mgr.disable_account(acc, "duplicate", f"trùng tài khoản FB với {owner}")
+            return "duplicate"
+
+    upd = dict(status="healthy", consecutive_flags=0, last_error=None, evidence_text=None,
+               evidence_screenshot=None, **common)
+    if uid:
+        upd["fb_user_id"] = uid
+    if reschedule:
+        upd["next_check_at"] = db.ts(nxt)
     db.update_acc(acc, **upd)
-    if prev not in ("healthy", "checking"):
-        ev.info("account", "health check OK → healthy", account=acc)
-    else:
-        ev.info("account", "health check OK", account=acc)
+    ev.info("account", "health check OK" + (" → healthy" if prev not in ("healthy", "checking") else ""),
+            account=acc)
     return "healthy"

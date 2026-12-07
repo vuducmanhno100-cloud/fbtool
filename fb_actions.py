@@ -1,5 +1,5 @@
-"""Thao tác trên trang Facebook dùng chung cho comment job / health / visibility.
-Selector FB thay đổi thường xuyên → gom hết ở đây để sửa một chỗ."""
+"""Thao tác trang Facebook dùng chung cho comment job / health / visibility.
+FB đổi giao diện thì sửa selector ở file này."""
 import asyncio
 import os
 import re
@@ -25,6 +25,13 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
 
 
+def key_fragment(text: str, limit: int = 80) -> str:
+    """Đoạn đặc trưng để dò comment: dòng dài nhất (FB tách mỗi dòng thành 1 phần tử riêng
+    và cắt comment dài bằng 'Xem thêm', nên không dò cả đoạn nhiều dòng)."""
+    lines = [normalize(l) for l in (text or "").splitlines()]
+    return max(lines, key=len, default="")[:limit]
+
+
 def url_kind(url: str) -> str | None:
     u = url.lower()
     if "/checkpoint" in u:
@@ -36,14 +43,15 @@ def url_kind(url: str) -> str | None:
 
 async def goto(page: Page, url: str):
     await page.goto(url, wait_until="domcontentloaded")
+    # FB không bao giờ "networkidle" (long-poll) → chỉ chờ sự kiện load, tối đa 10s
     try:
-        await page.wait_for_load_state("networkidle", timeout=10_000)
+        await page.wait_for_load_state("load", timeout=10_000)
     except Exception:
         pass
 
 
 async def screenshot(page: Page, name: str) -> str | None:
-    fn = f"{name}_{int(time.time())}.png"
+    fn = f"{name}_{int(time.time() * 1000)}.png"
     try:
         await page.screenshot(path=os.path.join(config.SCREENSHOTS_DIR, fn))
         return fn
@@ -60,32 +68,32 @@ async def body_text(page: Page) -> str:
 
 def find_pattern(text: str, patterns: list[str]) -> str | None:
     for p in patterns:
-        if p.lower() in text:
-            idx = text.find(p.lower())
+        idx = text.find(p.lower())
+        if idx >= 0:
             return text[max(0, idx - 40): idx + len(p) + 80]
     return None
 
 
 async def find_comment_box(page: Page):
-    timeout = config.get("ELEMENT_TIMEOUT_SECONDS") * 1000
-    deadline = time.monotonic() + timeout / 1000
+    deadline = time.monotonic() + config.get("ELEMENT_TIMEOUT_SECONDS")
     while time.monotonic() < deadline:
         for sel in COMMENT_BOX_SELECTORS:
             loc = page.locator(sel)
-            if await loc.count() > 0:
-                first = loc.first
-                try:
-                    await first.scroll_into_view_if_needed(timeout=3000)
-                    if await first.is_visible():
-                        return first
-                except Exception:
-                    continue
+            if await loc.count() == 0:
+                continue
+            first = loc.first
+            try:
+                await first.scroll_into_view_if_needed(timeout=3000)
+                if await first.is_visible():
+                    return first
+            except Exception:
+                continue
         await asyncio.sleep(1)
     return None
 
 
-async def type_comment(page: Page, box, text: str):
-    """Dán nội dung (insert_text ~ Ctrl+V). Xuống dòng dùng Shift+Enter để không submit."""
+async def type_comment(page: Page, text: str):
+    """Dán nội dung (insert_text ~ Ctrl+V). Xuống dòng bằng Shift+Enter để không submit."""
     lines = text.split("\n")
     for i, line in enumerate(lines):
         if line:
@@ -96,7 +104,7 @@ async def type_comment(page: Page, box, text: str):
 
 async def box_contains(box, text: str) -> bool:
     try:
-        return normalize(text) in normalize(await box.inner_text())
+        return key_fragment(text, 60) in normalize(await box.inner_text())
     except Exception:
         return False
 
@@ -105,39 +113,35 @@ async def switch_sort_all(page: Page) -> bool:
     for t in SORT_MENU_TEXTS:
         btn = page.get_by_text(t, exact=True)
         try:
-            if await btn.count() > 0 and await btn.first.is_visible():
-                await btn.first.click()
-                await asyncio.sleep(1.5)
-                for t2 in SORT_ALL_TEXTS:
-                    opt = page.get_by_text(t2, exact=False)
-                    if await opt.count() > 0:
-                        await opt.first.click()
-                        await asyncio.sleep(2)
-                        return True
+            if await btn.count() == 0 or not await btn.first.is_visible():
+                continue
+            await btn.first.click()
+            await asyncio.sleep(1.5)
+            for t2 in SORT_ALL_TEXTS:
+                opt = page.get_by_text(t2, exact=False)
+                if await opt.count() > 0:
+                    await opt.first.click()
+                    await asyncio.sleep(2)
+                    return True
         except Exception:
             continue
     return False
 
 
-# QUAN TRỌNG: bỏ qua mọi element nằm trong [contenteditable] (ô nhập comment)
-# để không match nhầm text còn trong ô nhập khi Enter không gửi được.
+# Bỏ qua phần tử nằm trong [contenteditable] (ô nhập) để không nhận nhầm
+# chữ còn kẹt trong ô khi Enter không gửi được.
 _FIND_JS = """
 (needle) => {
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-  const n = norm(needle);
-  if (!n) return {found: false};
-  const isEditable = (el) => !!(el && el.closest && el.closest('[contenteditable="true"]'));
+  if (!needle) return {found: false};
   let best = null;
   for (const el of document.querySelectorAll('div[dir="auto"], span[dir="auto"]')) {
-    if (isEditable(el)) continue;
-    if (norm(el.innerText).includes(n)) {
-      if (!best || el.innerText.length < best.innerText.length) best = el;
-    }
+    if (el.closest('[contenteditable="true"]')) continue;
+    if (norm(el.innerText).includes(needle) && (!best || el.innerText.length < best.innerText.length)) best = el;
   }
   if (!best) return {found: false};
   let link = null;
-  let node = best;
-  for (let i = 0; node && i < 15; i++, node = node.parentElement) {
+  for (let node = best, i = 0; node && i < 15; i++, node = node.parentElement) {
     const a = node.querySelector && node.querySelector('a[href*="comment_id"]');
     if (a) { link = a.href; break; }
   }
@@ -147,8 +151,7 @@ _FIND_JS = """
 
 
 async def find_comment_text(page: Page, text: str, scrolls: int = 6) -> dict:
-    """Scroll + tìm comment_text (đã chuẩn hóa). Bỏ qua contenteditable."""
-    needle = normalize(text)[:120]
+    needle = key_fragment(text)
     for i in range(scrolls + 1):
         try:
             r = await page.evaluate(_FIND_JS, needle)
@@ -167,7 +170,6 @@ async def content_unavailable(page: Page) -> str | None:
 
 
 async def needs_join_group(page: Page) -> bool:
-    text = await body_text(page)
-    has_join = find_pattern(text, config.get("JOIN_GROUP_PATTERNS")) is not None
-    has_box = await page.locator('div[role="textbox"][contenteditable="true"]').count() > 0
-    return has_join and not has_box
+    if find_pattern(await body_text(page), config.get("JOIN_GROUP_PATTERNS")) is None:
+        return False
+    return await page.locator('div[role="textbox"][contenteditable="true"]').count() == 0

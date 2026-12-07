@@ -1,49 +1,36 @@
-# PyInstaller spec — build bằng build.bat.
+# PyInstaller spec — chạy qua build.bat (build.bat tạo build/seed.db trước).
+# Không đóng gói binary Camoufox: app tự tải / cập nhật vào cache khi mở → EXE nhỏ, khởi động nhanh.
 import os
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_all
 
-datas = [("static", "static")]
+if not os.path.exists("build/seed.db"):
+    raise SystemExit("Thiếu build/seed.db — chạy build.bat thay vì gọi pyinstaller trực tiếp")
+
+datas = [("static", "static"), ("build/seed.db", ".")]
+binaries = []
+hiddenimports = [
+    "PIL.Image", "PIL.ImageDraw", "tray",
+    "config", "database", "event_logger", "browser_manager", "worker", "health_checker",
+    "visibility_checker", "fb_actions", "login_window", "updater", "version",
+]
 if os.path.exists("app.ico"):
     datas.append(("app.ico", "."))
 
-try:
-    from camoufox.pkgman import camoufox_path
-    cf_bin = camoufox_path()
-    cf_dir = os.path.dirname(cf_bin)
-    datas.append((cf_dir, "camoufox_bin"))
-    print(f"[spec] bundle Camoufox từ {cf_dir}")
-except Exception as e:
-    raise SystemExit(
-        f"Không tìm thấy Camoufox binary ({e}).\n"
-        f"Chạy trước: python -m camoufox fetch"
-    )
-
-# FIX CRITICAL:
-# collect_submodules cho Camoufox + Playwright để bundle tất cả internal modules
-# (camoufox.utils, camoufox.addons, camoufox.fingerprints, playwright._impl, ...).
-# Trước đây chỉ list "camoufox", "camoufox.async_api", "camoufox.pkgman" →
-# EXE chạy selftest OK nhưng crash khi user bấm Fix lần đầu (Camoufox lazy import
-# internal module không được bundle).
-# PIL submodules: tray.py dùng `from PIL import Image, ImageDraw` trong function.
-# Local modules: import trong function (`import health_checker` trong worker,
-# `import tray` trong main) → thêm explicit cho chắc.
-hiddenimports = (
-    collect_submodules("uvicorn")
-    + collect_submodules("camoufox")
-    + collect_submodules("playwright")
-    + collect_submodules("pystray")
-    + [
-        "PIL.Image", "PIL.ImageDraw",
-        "config", "database", "event_logger", "browser_manager",
-        "worker", "health_checker", "visibility_checker", "fb_actions",
-        "login_window", "tray",
-    ]
-)
+# Camoufox import lười nhiều module con + đọc file dữ liệu (fingerprint, locale) lúc chạy
+for pkg in ("camoufox", "playwright", "fpgen", "language_tags", "ua_parser", "uvicorn", "pystray"):
+    try:
+        d, b, h = collect_all(pkg)
+    except Exception as e:
+        print(f"[spec] bỏ qua {pkg}: {e}")
+        continue
+    datas += d
+    binaries += b
+    hiddenimports += h
 
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     excludes=["tkinter"],

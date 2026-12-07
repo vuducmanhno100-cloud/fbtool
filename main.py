@@ -1,49 +1,84 @@
-"""FB Comment Tool v2 — FastAPI entry, dashboard, tray, graceful shutdown."""
+"""FB Comment Tool — FastAPI + dashboard + tray + tự cập nhật."""
 import asyncio
 import os
 import shutil
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import webbrowser
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
+
+# EXE không console: stdout/stderr = None, vài thư viện ghi ra sẽ crash
+for _name in ("stdout", "stderr"):
+    if getattr(sys, _name) is None:
+        setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import config
+
 config.ensure_dirs()
 config.load()
 
 import database as db
 import event_logger as ev
 import login_window
-from browser_manager import BrowserManager, ProfileMissing
+import updater
+from browser_manager import BrowserManager, ProfileMissing, ensure_browser
+from version import APP_VERSION
 from worker import Manager
 
 browser = BrowserManager()
 mgr = Manager(browser)
 server: uvicorn.Server | None = None
+startup_state = {"phase": "starting", "error": None}
+
+
+async def startup_sequence():
+    """Chạy nền sau khi dashboard đã mở: cập nhật → đảm bảo Camoufox → mở browser."""
+    if await updater.check_and_apply(mgr, request_exit, startup=True):
+        startup_state["phase"] = "updating"
+        return
+    startup_state["phase"] = "browser"
+    while not mgr.shutting_down:
+        try:
+            path, fetched = await asyncio.to_thread(ensure_browser)
+            startup_state["error"] = None
+            ev.info("system", ("đã tải Camoufox mới: " if fetched else "Camoufox: ") + path)
+            break
+        except Exception as e:
+            startup_state["error"] = f"không tải được Camoufox: {e}"
+            ev.error("system", f"{startup_state['error']} — thử lại sau 60 giây")
+            await asyncio.sleep(60)
+    if mgr.shutting_down:
+        return
+    browser.ready = True
+    await mgr.start()
+    startup_state["phase"] = "ready"
+    mgr.spawn(updater.loop(mgr, request_exit))
 
 
 @asynccontextmanager
-async def lifespan(app):
+async def lifespan(_app):
     db.init()
-    await browser.start()
-    await mgr.start()
-    ev.info("system", f"Tool đã khởi động — dashboard http://{dash_host()}:{config.get('PORT')}")
+    mgr.prepare()
+    ev.info("system", f"FB Comment Tool {APP_VERSION} — dashboard http://{dash_host()}:{config.get('PORT')}")
+    mgr.spawn(startup_sequence())
     yield
     await mgr.shutdown()
     db.close()
 
 
-app = FastAPI(title="FB Comment Tool", lifespan=lifespan)
+app = FastAPI(title="FB Comment Tool", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def dash_host():
@@ -51,9 +86,36 @@ def dash_host():
     return "127.0.0.1" if h in ("0.0.0.0", "") else h
 
 
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    """Chặn trang web lạ gọi API (CSRF / DNS rebinding).
+    Request thay đổi dữ liệu phải có header X-FBTool (trình duyệt không cho site khác tự gắn)."""
+    host_hdr = request.headers.get("host", "")
+    if config.get("HOST") in ("127.0.0.1", "localhost"):
+        if urlparse(f"//{host_hdr}").hostname not in ("127.0.0.1", "localhost"):
+            return JSONResponse({"message": "host không hợp lệ"}, status_code=403)
+    if request.method not in ("GET", "HEAD"):
+        origin = request.headers.get("origin")
+        if request.headers.get("x-fbtool") != "1" or (origin and urlparse(origin).netloc != host_hdr):
+            return JSONResponse({"message": "request bị chặn"}, status_code=403)
+    return await call_next(request)
+
+
+@app.exception_handler(HTTPException)
+async def http_exc(_req, exc: HTTPException):
+    body = exc.detail if isinstance(exc.detail, dict) else {"message": exc.detail}
+    return JSONResponse(body, status_code=exc.status_code)
+
+
 def check_running():
     if mgr.shutting_down:
         raise HTTPException(503, "Tool đang tắt")
+
+
+def check_ready():
+    check_running()
+    if not mgr.ready.is_set():
+        raise HTTPException(409, startup_state["error"] or "Tool đang khởi động, chờ chút")
 
 
 def require_acc(acc):
@@ -61,10 +123,22 @@ def require_acc(acc):
         raise HTTPException(404, f"không có account {acc}")
 
 
+def require_login_closed(acc):
+    if login_window.is_open(acc):
+        raise HTTPException(409, "cửa sổ đăng nhập của acc này đang mở — đóng tab đó trước")
+
+
+def is_fb_url(url: str) -> bool:
+    u = urlparse(url)
+    host = (u.hostname or "").lower()
+    return u.scheme in ("http", "https") and (host == "facebook.com" or host.endswith(".facebook.com"))
+
+
+# ---------------------------------------------------------------- jobs
 class JobIn(BaseModel):
     account: str
-    post_url: str
-    comment_text: str
+    post_url: str = Field(max_length=2000)
+    comment_text: str = Field(max_length=8000)
     force: bool = False
 
 
@@ -72,14 +146,13 @@ class JobIn(BaseModel):
 async def create_job(j: JobIn):
     check_running()
     require_acc(j.account)
-    url = j.post_url.strip()
-    text = j.comment_text.strip()
-    if not url.startswith("http") or "facebook.com" not in url:
+    url, text = j.post_url.strip(), j.comment_text.strip()
+    if not is_fb_url(url):
         raise HTTPException(400, "post_url phải là link facebook.com")
     if not text:
         raise HTTPException(400, "comment trống")
     st = db.get_acc(j.account)
-    if st["disabled"] or st["status"] in config.get("BLOCK_JOB_STATUSES"):
+    if mgr.is_blocked(j.account):
         raise HTTPException(409, {"code": "account_blocked",
                                   "message": f"{j.account} đang {st['status']}" + (" (đã tắt)" if st["disabled"] else "")})
     if not j.force:
@@ -96,8 +169,8 @@ async def create_job(j: JobIn):
 
 
 @app.get("/api/jobs")
-async def list_jobs(limit: int = 100, account: str | None = None, status: str | None = None):
-    return db.list_jobs(min(limit, 500), account, status)
+async def list_jobs(limit: int = Query(100, ge=1, le=500), account: str | None = None, status: str | None = None):
+    return db.list_jobs(limit, account, status)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -128,7 +201,6 @@ async def mark_done(job_id: int):
 
 @app.post("/api/jobs/{job_id}/resend")
 async def resend(job_id: int, confirm: bool = False):
-    # Không cần check_running() ở đây — create_job() (gọi cuối hàm) đã tự gọi.
     j = db.get_job(job_id)
     if not j or j["status"] not in ("failed", "uncertain", "cancelled"):
         raise HTTPException(409, "chỉ gửi lại job failed/uncertain/cancelled")
@@ -138,6 +210,7 @@ async def resend(job_id: int, confirm: bool = False):
                                   comment_text=j["comment_text"], force=True))
 
 
+# ---------------------------------------------------------------- accounts
 def acc_view(acc):
     st = db.get_acc(acc)
     rt = mgr.rt.get(acc)
@@ -146,6 +219,8 @@ def acc_view(acc):
         profile_url=config.account_raw(acc).get("profile_url", ""),
         browser_running=browser.is_running(acc),
         login_window_open=login_window.is_open(acc),
+        blocked=mgr.is_blocked(acc),
+        need_fix=st["status"] in config.NEED_FIX_STATUSES,
         queued=db.count_queued(acc),
         bg_pending=rt.bg_queue.qsize() if rt else 0,
         busy=bool(rt and rt.page_lock.locked()),
@@ -160,10 +235,9 @@ async def accounts_status():
 
 @app.post("/api/accounts/{acc}/check")
 async def check_now(acc: str):
-    check_running()
+    check_ready()
     require_acc(acc)
-    st = db.get_acc(acc)
-    if st["disabled"]:
+    if db.get_acc(acc)["disabled"]:
         raise HTTPException(409, "acc đang tắt — dùng [Bật lại] hoặc [Fix]")
     mgr.push_health(acc, "on_demand")
     return {"ok": True}
@@ -171,20 +245,19 @@ async def check_now(acc: str):
 
 @app.post("/api/accounts/{acc}/fix")
 async def fix(acc: str):
-    check_running()
+    check_ready()
     require_acc(acc)
-    if login_window.is_open(acc):
-        raise HTTPException(409, "cửa sổ đăng nhập đang mở")
-    asyncio.create_task(login_window.run_fix(mgr, acc))
+    require_login_closed(acc)
+    mgr.spawn(login_window.run_fix(mgr, acc))
     return {"ok": True}
 
 
 @app.post("/api/accounts/{acc}/enable")
 async def enable(acc: str):
-    check_running()
+    check_ready()
     require_acc(acc)
-    st = db.get_acc(acc)
-    if st["status"] in ("checkpoint", "logged_out", "no_profile"):
+    require_login_closed(acc)
+    if db.get_acc(acc)["status"] in config.NEED_FIX_STATUSES:
         raise HTTPException(409, "acc cần [Fix] (đăng nhập/xác minh tay)")
     try:
         await mgr.enable_account(acc)
@@ -194,19 +267,19 @@ async def enable(acc: str):
 
 
 @app.get("/api/accounts/{acc}/health-history")
-async def health_history(acc: str, limit: int = 50):
-    return db.health_history(acc, min(limit, 500))
+async def health_history(acc: str, limit: int = Query(50, ge=1, le=500)):
+    return db.health_history(acc, limit)
 
 
 @app.get("/api/accounts/{acc}/cross-history")
-async def cross_history(acc: str, limit: int = 30):
-    return db.cross_history(acc, min(limit, 200))
+async def cross_history(acc: str, limit: int = Query(30, ge=1, le=200)):
+    return db.cross_history(acc, limit)
 
 
 class HealthCfg(BaseModel):
     enabled: bool | None = None
-    interval_minutes: int | None = None
-    check_before_job_if_older_than_minutes: int | None = None
+    interval_minutes: int | None = Field(None, ge=30)
+    check_before_job_if_older_than_minutes: int | None = Field(None, ge=0)
     steps: list[str] | None = None
     profile_url: str | None = None
 
@@ -216,26 +289,17 @@ async def put_health_config(acc: str, cfg: HealthCfg):
     require_acc(acc)
     vals = {k: v for k, v in cfg.model_dump().items() if v is not None}
     if "steps" in vals:
-        vals["steps"] = [s for s in vals["steps"] if s in ("me", "support", "groups_feed")] or ["me"]
-    if "interval_minutes" in vals and vals["interval_minutes"] < 30:
-        raise HTTPException(400, "interval tối thiểu 30 phút")
+        vals["steps"] = [s for s in vals["steps"] if s in config.HEALTH_STEPS] or ["me"]
+    if "profile_url" in vals:
+        vals["profile_url"] = vals["profile_url"].strip()
+        if vals["profile_url"] and not is_fb_url(vals["profile_url"]):
+            raise HTTPException(400, "profile_url phải là link facebook.com")
 
-    old_interval = config.health_config(acc).get("interval_minutes")
-    interval_changed = "interval_minutes" in vals and vals["interval_minutes"] != old_interval
-
+    old = config.health_config(acc)
     config.update_account(acc, vals)
-
-    if interval_changed:
-        new_next = datetime.now() + timedelta(minutes=vals["interval_minutes"])
-        db.update_acc(acc, next_check_at=db.ts(new_next))
-
-    if vals.get("enabled") is True:
-        st = db.get_acc(acc)
-        if not st["next_check_at"]:
-            hc = config.health_config(acc)
-            new_next = datetime.now() + timedelta(minutes=hc["interval_minutes"])
-            db.update_acc(acc, next_check_at=db.ts(new_next))
-
+    hc = config.health_config(acc)
+    if hc["interval_minutes"] != old["interval_minutes"] or (hc["enabled"] and not db.get_acc(acc)["next_check_at"]):
+        db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=hc["interval_minutes"])))
     ev.info("account", f"cập nhật cấu hình: {vals}", account=acc)
     return acc_view(acc)
 
@@ -248,22 +312,26 @@ class AccIn(BaseModel):
 @app.post("/api/accounts")
 async def add_account(a: AccIn):
     check_running()
+    acc, url = a.account.strip(), a.profile_url.strip()
+    if url and not is_fb_url(url):
+        raise HTTPException(400, "profile_url phải là link facebook.com")
     try:
-        config.add_account(a.account.strip(), a.profile_url.strip())
+        config.add_account(acc, url)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    await mgr.add_account_runtime(a.account.strip(), start_browser=False)
-    ev.info("account", "thêm acc — bấm [Fix] để đăng nhập", account=a.account)
-    return acc_view(a.account.strip())
+    await mgr.add_account(acc)
+    ev.info("account", "thêm acc — bấm [Fix] để đăng nhập", account=acc)
+    return acc_view(acc)
 
 
 @app.delete("/api/accounts/{acc}")
 async def delete_account(acc: str, confirm: bool = False, keep_profile: bool = True):
     require_acc(acc)
+    require_login_closed(acc)
     if not confirm:
         raise HTTPException(400, "cần confirm=true")
     db.cancel_queued_for_account(acc, "account_removed")
-    await mgr.remove_account_runtime(acc)
+    await mgr.remove_account(acc)
     config.remove_account(acc)
     db.delete_account_rows(acc)
     if not keep_profile:
@@ -272,9 +340,10 @@ async def delete_account(acc: str, confirm: bool = False, keep_profile: bool = T
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- events / system
 @app.get("/api/events")
-async def events(since: int = 0, wait: int = Query(25, le=30)):
-    if since <= 0:
+async def events(since: int = Query(0, ge=0), wait: int = Query(25, ge=0, le=30)):
+    if since == 0:
         return db.recent_events(200)
     for _ in range(wait * 2):
         rows = db.events_since(since)
@@ -284,12 +353,44 @@ async def events(since: int = 0, wait: int = Query(25, le=30)):
     return []
 
 
+def component_versions() -> dict:
+    from importlib.metadata import PackageNotFoundError, version
+    out = {"app": APP_VERSION}
+    for pkg in ("camoufox", "playwright", "fastapi", "uvicorn"):
+        try:
+            out[pkg] = version(pkg)
+        except PackageNotFoundError:
+            out[pkg] = None
+    try:
+        from camoufox.pkgman import installed_verstr
+        out["camoufox_browser"] = installed_verstr()
+    except Exception:
+        out["camoufox_browser"] = None
+    return out
+
+
 @app.get("/api/system")
 async def system():
-    return {"data_dir": config.DATA_DIR, "shutting_down": mgr.shutting_down,
-            "config": {k: config.get(k) for k in ("MIN_DELAY_BETWEEN_JOBS", "STEP_DELAY_SECONDS",
-                                                  "RECHECK_VISIBILITY_MINUTES", "DUPLICATE_WINDOW_MINUTES",
-                                                  "COMMENT_QUEUE_MAX")}}
+    return {
+        "data_dir": config.DATA_DIR,
+        "shutting_down": mgr.shutting_down,
+        "phase": startup_state["phase"],
+        "startup_error": startup_state["error"],
+        "frozen": config.FROZEN,
+        "versions": await asyncio.to_thread(component_versions),
+        "update": mgr.update_info,
+        "shutdown_timeout": config.get("SHUTDOWN_TIMEOUT"),
+    }
+
+
+@app.post("/api/system/update")
+async def update_now():
+    check_running()
+    if not config.FROZEN:
+        raise HTTPException(409, "bản dev: cập nhật bằng git pull rồi chạy lại run_dev.bat")
+    if not await updater.check_and_apply(mgr, request_exit, force=True):
+        raise HTTPException(409, "không có bản mới hoặc cập nhật lỗi — xem event log")
+    return {"ok": True}
 
 
 @app.post("/api/system/open-data-dir")
@@ -298,75 +399,80 @@ async def open_data_dir():
     return {"ok": True}
 
 
+def desktop_dir() -> str:
+    if sys.platform == "win32":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:  # CSIDL_DESKTOPDIRECTORY
+            return buf.value
+    path = os.path.join(os.path.expanduser("~"), "Desktop")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+EXPORT_SKIP_DIRS = {"update"}
+EXPORT_SKIP_FILES = {os.path.basename(config.DB_PATH) + s for s in ("", "-wal", "-shm")} | {"app.lock"}
+
+
 @app.post("/api/system/export")
 async def export_data():
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    os.makedirs(desktop, exist_ok=True)
-    out = os.path.join(desktop, f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
+    out = os.path.join(desktop_dir(), f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
+    held, busy, closed = [], [], []
 
-    held_locks: list[str] = []
-    busy_skipped: list[str] = []
-    closed: list[str] = []
-    skipped = 0
-
-    for acc in config.accounts():
-        st = db.get_acc(acc)
-        if st["disabled"]:
-            continue
-        rt = mgr.rt.get(acc)
-        if not rt:
-            continue
+    # Firefox khóa file profile khi đang chạy → tạm đóng browser của acc đang rảnh
+    for acc, rt in list(mgr.rt.items()):
         try:
             await asyncio.wait_for(rt.page_lock.acquire(), timeout=1.0)
-            held_locks.append(acc)
+            held.append(acc)
         except asyncio.TimeoutError:
-            busy_skipped.append(acc)
-
-    for acc in list(held_locks):
-        if not browser.is_running(acc):
-            continue
-        try:
+            busy.append(acc)
+    for acc in held:
+        if browser.is_running(acc):
             await browser.stop_account(acc)
             closed.append(acc)
-        except Exception as e:
-            ev.warn("system", f"không đóng được browser {acc} để export: {e}", account=acc)
 
     try:
         def do_zip():
-            n = 0
-            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-                for root, _dirs, files in os.walk(config.DATA_DIR):
-                    for f in files:
-                        p = os.path.join(root, f)
-                        try:
-                            z.write(p, os.path.relpath(p, config.DATA_DIR))
-                        except (PermissionError, OSError):
-                            n += 1
-            return n
+            skipped = 0
+            with tempfile.TemporaryDirectory() as tmp:
+                snap = os.path.join(tmp, os.path.basename(config.DB_PATH))
+                db.backup_to(snap)
+                with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                    z.write(snap, os.path.basename(config.DB_PATH))
+                    for root, dirs, files in os.walk(config.DATA_DIR):
+                        if root == config.DATA_DIR:
+                            dirs[:] = [d for d in dirs if d not in EXPORT_SKIP_DIRS]
+                        for f in files:
+                            if root == config.DATA_DIR and f in EXPORT_SKIP_FILES:
+                                continue
+                            p = os.path.join(root, f)
+                            try:
+                                z.write(p, os.path.relpath(p, config.DATA_DIR))
+                            except OSError:
+                                skipped += 1
+            return skipped
         skipped = await asyncio.to_thread(do_zip)
     finally:
         for acc in closed:
-            try:
-                st = db.get_acc(acc)
-                if not st["disabled"] and browser.profile_exists(acc):
+            if acc in mgr.rt and not db.get_acc(acc)["disabled"]:
+                try:
                     await browser.start_account(acc)
-            except Exception as e:
-                ev.warn("system", f"không mở lại được browser {acc} sau export: {e}", account=acc)
-        for acc in held_locks:
-            try:
-                mgr.rt[acc].page_lock.release()
-            except Exception:
-                pass
+                except Exception as e:
+                    ev.warn("system", f"không mở lại được browser sau export: {e}", account=acc)
+        for acc in held:
+            rt = mgr.rt.get(acc)
+            if rt and rt.page_lock.locked():
+                rt.page_lock.release()
 
     msg = f"Export data → {out}"
     if closed:
         msg += f" (tạm đóng {len(closed)} browser)"
-    if busy_skipped:
-        msg += f" — BỎ QUA {len(busy_skipped)} acc đang bận ({', '.join(busy_skipped)}): session có thể không đầy đủ"
+    if busy:
+        msg += f" — BỎ QUA {len(busy)} acc đang bận ({', '.join(busy)}): session có thể không đầy đủ"
     if skipped:
         msg += f" — bỏ qua {skipped} file bị khóa"
     ev.info("system", msg)
-    return {"path": out, "skipped": skipped, "browser_closed": len(closed), "busy_skipped": busy_skipped}
+    return {"path": out, "skipped": skipped, "browser_closed": len(closed), "busy_skipped": busy}
 
 
 @app.post("/api/system/quit")
@@ -383,25 +489,36 @@ async def index():
     return FileResponse(config.resource_path(os.path.join("static", "index.html")))
 
 
-@app.exception_handler(HTTPException)
-async def http_exc(_req, exc: HTTPException):
-    d = exc.detail
-    body = d if isinstance(d, dict) else {"message": d}
-    return JSONResponse(body, status_code=exc.status_code)
-
-
+# ---------------------------------------------------------------- process
 def open_folder(path):
     if sys.platform == "win32":
         os.startfile(path)  # noqa
-    elif sys.platform == "darwin":
-        os.system(f'open "{path}"')
     else:
-        os.system(f'xdg-open "{path}" >/dev/null 2>&1 &')
+        import subprocess
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
 
 
 def request_exit():
     if server:
         server.should_exit = True
+
+
+def acquire_single_instance():
+    """Khóa file thay cho kiểm tra port: uvicorn chỉ mở port sau lifespan nên kiểm tra port
+    không chặn được lần bấm đúp thứ 2 khi app đang khởi động."""
+    f = open(config.LOCK_PATH, "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def port_in_use(host, port) -> bool:
@@ -414,32 +531,25 @@ def port_in_use(host, port) -> bool:
 
 
 def selftest() -> int:
-    """`FBCommentTool.exe --selftest`: kiểm tra EXE mở được Camoufox bundle.
-    Chạy được cả dev (cache) lẫn EXE (bundle)."""
+    """`FBCommentTool.exe --selftest` (build.bat gọi): kiểm tra seed DB + mở Camoufox headless."""
     import traceback
-    from browser_manager import resolve_camoufox_exe
     from camoufox.async_api import AsyncCamoufox
 
     out = os.path.join(config.LOG_DIR, "selftest.txt")
     try:
-        exe = resolve_camoufox_exe()
+        seed = config.resource_path("seed.db")
+        if config.FROZEN and not os.path.exists(seed):
+            raise RuntimeError("thiếu seed.db trong EXE")
+        path, _ = ensure_browser()
 
         async def run():
-            cm = AsyncCamoufox(headless=True, executable_path=exe, humanize=False)
-            browser_obj = await cm.__aenter__()
-            try:
-                page = await browser_obj.new_page()
+            async with AsyncCamoufox(headless=True, humanize=False) as b:
+                page = await b.new_page()
                 await page.goto("about:blank")
-                ua = await page.evaluate("() => navigator.userAgent")
-                return ua
-            finally:
-                try:
-                    await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=15)
-                except Exception:
-                    pass
+                return await page.evaluate("() => navigator.userAgent")
 
         ua = asyncio.run(run())
-        msg, code = f"OK: Camoufox\nUA: {ua}\nBinary: {exe}", 0
+        msg, code = f"OK {APP_VERSION}\nUA: {ua}\nCamoufox: {path}", 0
     except Exception:
         msg, code = "FAIL:\n" + traceback.format_exc(), 1
     with open(out, "w", encoding="utf-8") as f:
@@ -452,34 +562,37 @@ def main():
     ev.setup_logging()
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+
     host, port = config.get("HOST"), config.get("PORT")
     url = f"http://{dash_host()}:{port}"
-    if port_in_use(host, port):
+    lock = acquire_single_instance()
+    if lock is None:  # đã có một bản đang chạy
         webbrowser.open(url)
+        return
+    if port_in_use(host, port):
+        ev.log.error(f"port {port} đang bị chương trình khác dùng — đổi PORT trong {config.CONFIG_PATH}")
         return
 
     if sys.platform == "win32" and hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, lambda *_: request_exit())
 
-    cfg = uvicorn.Config(app, host=host, port=port, log_level="warning",
-                         timeout_graceful_shutdown=5, log_config=None)
-    server = uvicorn.Server(cfg)
-
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning",
+                                           timeout_graceful_shutdown=5, log_config=None))
+    tray = None
     try:
         import tray
         tray.start(url, open_folder_cb=lambda: open_folder(config.DATA_DIR), quit_cb=request_exit)
     except Exception as e:
         ev.log.warning(f"không khởi động được tray: {e}")
-
     if config.get("OPEN_DASHBOARD_ON_START"):
-        threading.Timer(2.5, lambda: webbrowser.open(url)).start()
+        threading.Timer(2.0, lambda: webbrowser.open(url)).start()
 
-    server.run()
     try:
-        import tray
-        tray.stop()
-    except Exception:
-        pass
+        server.run()
+    finally:
+        if tray:
+            tray.stop()
+        lock.close()
 
 
 if __name__ == "__main__":
