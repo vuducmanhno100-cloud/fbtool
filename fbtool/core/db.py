@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from .. import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -74,7 +74,10 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
 # Migration theo PRAGMA user_version: MIGRATIONS[n] nâng DB từ version n lên n+1.
-MIGRATIONS: dict[int, str] = {}
+MIGRATIONS: dict[int, str] = {
+    1: "ALTER TABLE accounts_status ADD COLUMN fb_name TEXT;",  # tên Facebook hiển thị thay cho acc1, acc2...
+    2: "ALTER TABLE jobs ADD COLUMN verify_at TIMESTAMP;",  # lúc kiểm tra lại comment (sau khi đăng N phút)
+}
 
 _conn: sqlite3.Connection | None = None
 _lock = threading.RLock()
@@ -280,8 +283,15 @@ def recover_jobs():
     """Chạy lúc khởi động, trước khi start worker."""
     failed, uncertain = close_running_jobs()
     queued = q1("SELECT COUNT(*) c FROM jobs WHERE status='queued'")["c"]
-    x("UPDATE jobs SET visibility='unverified' WHERE status IN ('done','uncertain') AND visibility='pending'")
+    x("UPDATE jobs SET visibility='pending' WHERE visibility='checking'")  # kiểm tra bị ngắt → làm lại
+    x("""UPDATE jobs SET visibility='unverified' WHERE status IN ('done','uncertain')
+         AND visibility='pending' AND verify_at IS NULL""")
     return failed, uncertain, queued
+
+
+def due_verifications(limit=20):
+    return q("""SELECT * FROM jobs WHERE status IN ('done','uncertain') AND visibility='pending'
+                AND verify_at IS NOT NULL AND verify_at <= ? ORDER BY verify_at LIMIT ?""", (now(), limit))
 
 
 # ---------------------------------------------------------------- accounts_status
@@ -303,6 +313,11 @@ def update_acc(account, **fields):
         fields["status_since"] = now()
     cols = ", ".join(f"{k}=?" for k in fields)
     x(f"UPDATE accounts_status SET {cols} WHERE account=?", (*fields.values(), account))
+
+
+def label(account) -> str:
+    """Tên hiển thị của acc: tên tự đặt > tên Facebook > mã acc."""
+    return config.account_raw(account).get("display_name") or get_acc(account).get("fb_name") or account
 
 
 def all_acc_status():

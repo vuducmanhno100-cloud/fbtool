@@ -3,7 +3,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .. import winutil
-from .common import COLORS, JOB_LABEL, VIS_LABEL, one_line, scrolled_tree, sync_tree
+from .common import COLORS, JOB_LABEL, one_line, scrolled_tree, sync_tree
 from .dialogs import ImageViewer, JobDetailDialog
 
 FILTERS = [("Tất cả", None)] + [(v, k) for k, v in JOB_LABEL.items()]
@@ -14,6 +14,7 @@ class JobsView(ttk.Frame):
         super().__init__(parent, padding=6)
         self.app, self.svc = app, app.svc
         self.rows: dict[str, dict] = {}
+        self.labels: dict[str, str] = {}
 
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(0, 6))
@@ -24,14 +25,14 @@ class JobsView(ttk.Frame):
         self.filter.bind("<<ComboboxSelected>>", lambda _e: self.app.refresh_soon())
         self.buttons = {}
         for key, text in [("cancel", "Hủy"), ("resend", "Gửi lại"), ("done", "Đánh dấu đã đăng"),
-                          ("post", "Mở bài viết"), ("shot", "Xem ảnh"), ("detail", "Chi tiết")]:
+                          ("post", "Mở bài / reel"), ("shot", "Xem ảnh"), ("detail", "Chi tiết")]:
             self.buttons[key] = ttk.Button(top, text=text, command=lambda k=key: self.action(k))
             self.buttons[key].pack(side="left", padx=(0, 4))
 
         self.tree = scrolled_tree(self, [
-            ("id", "#", 55, "e"), ("time", "Giờ", 60, "center"), ("acc", "Tài khoản", 100, "w"),
-            ("status", "Trạng thái", 100, "w"), ("vis", "Hiển thị", 120, "w"), ("text", "Nội dung", 330, "w"),
-            ("info", "Lỗi / bước", 360, "w")], height=10)
+            ("id", "#", 55, "e"), ("time", "Giờ", 60, "center"), ("acc", "Tài khoản", 170, "w"),
+            ("status", "Trạng thái", 200, "w"), ("text", "Nội dung", 360, "w"), ("info", "Lỗi / bước", 360, "w")],
+            height=10)
         self.tree.container.pack(fill="both", expand=True)
         self.tree.tag_configure("done", foreground=COLORS["ok"])
         self.tree.tag_configure("failed", foreground=COLORS["err"])
@@ -40,25 +41,36 @@ class JobsView(ttk.Frame):
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_buttons())
         self.tree.bind("<Double-1>", lambda _e: self.action("detail"))
         self.menu = tk.Menu(self, tearoff=False)
-        for key, text in [("detail", "Chi tiết"), ("post", "Mở bài viết"), ("shot", "Xem ảnh"), ("cancel", "Hủy"),
+        for key, text in [("detail", "Chi tiết"), ("post", "Mở bài / reel"), ("shot", "Xem ảnh"), ("cancel", "Hủy"),
                           ("resend", "Gửi lại"), ("done", "Đánh dấu đã đăng")]:
             self.menu.add_command(label=text, command=lambda k=key: self.action(k))
         self.tree.bind("<Button-3>", self._popup)
         self._update_buttons()
 
-    def refresh(self, jobs: list[dict]):
+    def refresh(self, jobs: list[dict], labels: dict[str, str]):
+        self.labels = labels
         status = FILTERS[self.filter.current()][1]
         if status:
             jobs = [j for j in jobs if j["status"] == status]
         self.rows = {str(j["id"]): j for j in jobs}
         out = []
         for j in jobs:
-            vis = VIS_LABEL.get(j["visibility"], j["visibility"]) if j["status"] in ("done", "uncertain") else "—"
+            st = JOB_LABEL.get(j["status"], j["status"])
+            if j["status"] in ("done", "uncertain"):
+                vis = j["visibility"]
+                if vis == "pending" and j.get("verify_at"):
+                    st += f" · kiểm tra lúc {j['verify_at'][11:16]}"
+                elif vis == "checking":
+                    st += " · đang kiểm tra"
+                elif vis == "hidden":
+                    st += " · bị ẩn ⚠"
+                elif vis == "visible":
+                    st += " ✓"
             info = j["step"] if j["status"] == "running" else (j["error"] or "")
             if j["attempts"]:
                 info = f"[thử lại {j['attempts']}] {info}"
             out.append((str(j["id"]), (
-                j["id"], j["created_at"][11:16], j["account"], JOB_LABEL.get(j["status"], j["status"]), vis,
+                j["id"], j["created_at"][11:16], labels.get(j["account"], j["account"]), st,
                 one_line(j["comment_text"]), one_line(info, 200)), (j["status"],)))
         sync_tree(self.tree, out)
         self._update_buttons()
@@ -103,5 +115,5 @@ class JobsView(ttk.Frame):
         elif key == "shot" and j["screenshot"]:
             ImageViewer(self, j["screenshot"])
         elif key == "detail":
-            JobDetailDialog(self, self.svc.job(jid) or j)
+            JobDetailDialog(self, self.svc.job(jid) or j, self.labels)
         self.app.refresh_soon()

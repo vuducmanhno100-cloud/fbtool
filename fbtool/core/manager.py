@@ -13,7 +13,7 @@ from . import events as ev
 from . import fb
 from . import health
 from . import visibility
-from .browser import BrowserManager, ProfileLocked, ProfileMissing
+from .browser import BrowserManager, ProfileMissing
 
 
 class TaskCancelled(Exception):
@@ -100,11 +100,11 @@ class Manager:
             ev.info("system", f"Recovery: {queued} job chờ chạy lại, {failed} failed, {uncertain} uncertain")
 
     async def start(self):
-        """Gọi sau khi Camoufox sẵn sàng: mở browser, lên lịch health check, chạy scheduler."""
+        """Gọi sau khi Camoufox sẵn sàng: lên lịch health check, chạy scheduler.
+        Không mở sẵn trình duyệt — chỉ mở khi có việc (tiết kiệm RAM)."""
         accs = list(self.rt)
         interval_default = config.get("HEALTH_CHECK_DEFAULT")["interval_minutes"]
         for i, acc in enumerate(accs):
-            await self._open_browser(acc)
             if not db.get_acc(acc)["next_check_at"]:
                 offset = i * interval_default / max(1, len(accs))  # rải đều, tránh check cùng lúc
                 db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=offset)))
@@ -140,19 +140,6 @@ class Manager:
         elif db.get_acc(acc)["status"] == "no_profile":
             db.update_acc(acc, status="unknown", disabled=0, last_error=None)
         return rt
-
-    async def _open_browser(self, acc):
-        st = db.get_acc(acc)
-        if st["disabled"] or not self.browser.profile_exists(acc):
-            return
-        try:
-            await self.browser.start_account(acc)
-        except ProfileLocked as e:
-            db.update_acc(acc, status="unknown", last_error=str(e))
-            ev.error("system", f"{e}. Kiểm tra xem có tiến trình Camoufox cũ còn chạy không.", account=acc)
-        except Exception as e:
-            db.update_acc(acc, status="unknown", last_error=f"browser_crash: {e}")
-            ev.error("system", f"browser_crash khi mở: {e}", account=acc)
 
     async def add_account(self, acc):
         if acc in self.rt:
@@ -225,15 +212,11 @@ class Manager:
         rt.in_queue.clear()
         while not rt.comment_queue.empty():
             rt.comment_queue.get_nowait()
-        # chuyển visibility check đang chờ sang acc khác; không còn ai thì đánh unverified
+        # kiểm tra comment đang chờ ở acc này → trả về hàng đợi, scheduler giao cho acc khác
         while not rt.bg_queue.empty():
             t = rt.bg_queue.get_nowait()
-            if t["type"] != "visibility":
-                continue
-            nxt = [c for c in t["candidates"] if self.acc_active(c)]
-            pushed = bool(nxt) and self.push_bg(nxt[0], {**t, "candidates": nxt[1:]})
-            if not pushed and not t.get("recheck"):
-                db.update_job(t["job_id"], visibility="unverified")
+            if t["type"] == "visibility":
+                db.update_job(t["job_id"], visibility="pending")
         rt.pending_health = False
         if rt.current and not rt.current.submitted:
             rt.current.cancel_reason = "account_blocked"
@@ -310,24 +293,20 @@ class Manager:
         # ưu tiên acc healthy, rồi acc rảnh nhất
         return sorted(others, key=lambda a: (db.get_acc(a)["status"] != "healthy", self.rt[a].bg_queue.qsize()))
 
-    def schedule_visibility(self, job_id, poster, recheck=False, delay=0):
-        if not self.visibility_candidates(poster):
-            if not recheck:
-                db.update_job(job_id, visibility="unverified")
-                ev.warn("visibility", "visibility_unverified: không có acc khác để check", account=poster, job_id=job_id)
-            return
-
-        def push():
-            c = self.visibility_candidates(poster)
-            pushed = bool(c) and self.push_bg(c[0], {"type": "visibility", "job_id": job_id,
-                                                     "candidates": c[1:], "recheck": recheck})
-            if not pushed and not recheck:
-                db.update_job(job_id, visibility="unverified")
-
-        if delay:
-            self.call_later(delay, push)
-        else:
-            push()
+    def dispatch_verifications(self):
+        """Comment đã đăng đủ VERIFY_AFTER_MINUTES phút → giao 1 lần kiểm tra (kèm 1 ảnh chụp).
+        Ưu tiên acc khác (phát hiện bị ẩn); không còn ai thì chính acc đăng tự kiểm tra."""
+        for job in db.due_verifications():
+            jid, poster = job["id"], job["account"]
+            cands = self.visibility_candidates(poster) + ([poster] if self.acc_active(poster) else [])
+            if not cands:
+                db.update_job(jid, visibility="unverified")
+                ev.warn("visibility", "không có acc nào hoạt động để kiểm tra comment — tự kiểm tra tay",
+                        account=poster, job_id=jid)
+                continue
+            db.update_job(jid, visibility="checking")
+            if not self.push_bg(cands[0], {"type": "visibility", "job_id": jid, "candidates": cands[1:]}):
+                db.update_job(jid, visibility="pending")  # hàng đợi đầy → vòng sau thử lại
 
     # ------------------------------------------------------------ workers
     async def _comment_worker(self, rt: AccountRuntime):
@@ -425,7 +404,7 @@ class Manager:
         try:
             page = await self.browser.new_page(acc)
             await fb.goto(page, job["post_url"])
-            await self._job_step(ctx, "a. mở bài viết")
+            await self._job_step(ctx, "a. mở bài viết / reel")
             kind = fb.url_kind(page.url)
             if kind:
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_{kind}")
@@ -438,18 +417,25 @@ class Manager:
                 self._finish(job_id, "failed", "post_unavailable: bài không mở được với acc này", shot)
                 return
             await self._job_step(ctx, "b. check login")
+            reel = fb.is_reel(page.url)
+            if reel and not await fb.open_comments(page):
+                shot = await fb.screenshot(page, f"{acc}_job{job_id}_reel")
+                self._finish(job_id, "failed", "reel_comment_button_not_found: không mở được khung bình luận của reel",
+                             shot)
+                return
             box = await fb.find_comment_box(page)
             if not box:
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_nobox")
-                reason = "comment_box_not_found" + (" (chưa join group?)" if await fb.needs_join_group(page) else "")
+                hint = " (reel tắt bình luận?)" if reel else (" (chưa join group?)" if await fb.needs_join_group(page) else "")
+                reason = "comment_box_not_found" + hint
                 self._finish(job_id, "failed", reason, shot)
                 return
             await box.click()
             await self._job_step(ctx, "c. click comment box")
-            await fb.type_comment(page, text)
-            if not await fb.box_contains(box, text):
+            if not await fb.paste_comment(page, box, text):
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_paste")
-                self._finish(job_id, "failed", "paste_failed: nội dung trong ô không khớp", shot)
+                self._finish(job_id, "failed", "paste_failed: nội dung trong ô không khớp (thiếu hoặc bị nhân đôi) "
+                                               "— đã xóa ô, chưa gửi", shot)
                 return
             await self._job_step(ctx, "d. paste comment")
 
@@ -460,45 +446,37 @@ class Manager:
             ev.info("job", "đã bấm Enter", account=acc, job_id=job_id)
             await self._job_step(ctx, "e. đã submit")
             db.update_job(job_id, step="f. verify")
-            shot = await fb.screenshot(page, f"{acc}_job{job_id}_after")
-
+            # Xác nhận nhanh để báo trạng thái (không chụp ảnh); ảnh + kiểm tra chính thức sau VERIFY_AFTER_MINUTES.
+            later = f"kiểm tra lại + chụp ảnh sau {config.get('VERIFY_AFTER_MINUTES')} phút"
             if await fb.box_contains(box, text):
-                self._finish(job_id, "uncertain", "submit_failed: chữ vẫn trong ô nhập sau Enter — "
-                                                  "tool KHÔNG tự bấm lại, kiểm tra tay", shot)
-                self.schedule_visibility(job_id, acc)
+                self._finish(job_id, "uncertain", "submit_failed: chữ vẫn trong ô nhập sau Enter — tool KHÔNG tự "
+                                                  f"bấm lại · {later}", None)
                 return
-
             found = await fb.find_comment_text(page, text, scrolls=3)
             if not found["found"]:
                 await asyncio.sleep(5)
                 await page.reload(wait_until="domcontentloaded")
                 await self.step_pause()
+                await fb.open_comments(page)  # reel: tải lại thì khung bình luận đóng, mở lại
                 await fb.switch_sort_all(page)
                 found = await fb.find_comment_text(page, text, scrolls=8)
-                shot = await fb.screenshot(page, f"{acc}_job{job_id}_verify2") or shot
             if found["found"]:
                 db.update_job(job_id, comment_permalink=found.get("permalink"))
-                self._finish(job_id, "done", None, shot)
-                ev.info("job", "posted ✓", account=acc, job_id=job_id, screenshot=shot)
-                self.schedule_visibility(job_id, acc)
-                rmin = config.get("RECHECK_VISIBILITY_MINUTES")
-                if rmin:
-                    self.schedule_visibility(job_id, acc, recheck=True, delay=rmin * 60)
+                self._finish(job_id, "done", None, None)
+                ev.info("job", f"đã đăng ✓ — {later}", account=acc, job_id=job_id)
             else:
-                self._finish(job_id, "uncertain", "post_uncertain: đã submit nhưng chưa thấy comment "
-                                                  "(có thể đang chờ duyệt) — KHÔNG tự gửi lại", shot)
-                self.schedule_visibility(job_id, acc)
+                self._finish(job_id, "uncertain", "post_uncertain: đã gửi nhưng chưa thấy comment (có thể chờ duyệt) "
+                                                  f"— KHÔNG tự gửi lại · {later}", None)
         except TaskCancelled as tc:
             if tc.reason == "shutdown":
                 self._finish(job_id, "failed", "shutdown (chưa submit, gửi lại an toàn)", shot)
             else:
                 self._finish(job_id, "cancelled", tc.reason, shot)
         except Exception as e:
-            if page is not None and shot is None:
+            if page is not None and shot is None and not ctx.submitted:  # đã gửi thì chỉ chụp ở lần kiểm tra sau
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_error")
             if ctx.submitted:
-                self._finish(job_id, "uncertain", f"post_uncertain: lỗi sau submit: {type(e).__name__}: {e}"[:500], shot)
-                self.schedule_visibility(job_id, acc)
+                self._finish(job_id, "uncertain", f"post_uncertain: lỗi sau submit: {type(e).__name__}: {e}"[:500], None)
             elif is_network_error(e) and job["attempts"] < config.get("MAX_RETRIES"):
                 n = job["attempts"] + 1
                 delay = config.get("RETRY_DELAY_SECONDS")
@@ -523,8 +501,11 @@ class Manager:
         fields = dict(status=status, error=error, finished_at=db.now(), step=None)
         if shot:
             fields["screenshot"] = shot
-        if status != "done":
-            fields["visibility"] = "pending" if status == "uncertain" else "unverified"
+        if status in ("done", "uncertain"):
+            fields["visibility"] = "pending"
+            fields["verify_at"] = db.ts(datetime.now() + timedelta(minutes=config.get("VERIFY_AFTER_MINUTES")))
+        else:
+            fields["visibility"] = "unverified"
         db.update_job(job_id, **fields)
         job = db.get_job(job_id)
         if status in ("failed", "cancelled", "uncertain"):
@@ -538,6 +519,8 @@ class Manager:
             try:
                 now = datetime.now()
                 ev.check_disk_space()
+                self.dispatch_verifications()
+                await self._close_idle_browsers()
                 for acc in list(self.rt):
                     self.refill(acc)
                     if not self.acc_active(acc) or not config.health_config(acc)["enabled"]:
@@ -560,6 +543,20 @@ class Manager:
             except Exception as e:
                 ev.error("system", f"scheduler lỗi: {e}")
             await asyncio.sleep(30)
+
+    async def _close_idle_browsers(self):
+        """Đóng trình duyệt của acc rảnh quá BROWSER_IDLE_CLOSE_MINUTES — mỗi Camoufox ~250 MB RAM.
+        Lần làm việc sau tự mở lại (mất vài giây)."""
+        minutes = config.get("BROWSER_IDLE_CLOSE_MINUTES")
+        if not minutes:
+            return
+        for acc, rt in list(self.rt.items()):
+            if (not self.browser.is_running(acc) or rt.page_lock.locked() or rt.comment_queue.qsize()
+                    or rt.bg_queue.qsize() or self.browser.idle_seconds(acc) < minutes * 60):
+                continue
+            async with rt.page_lock:  # giữ khóa để không job nào chen vào lúc đang đóng
+                if self.browser.idle_seconds(acc) >= minutes * 60 and not rt.comment_queue.qsize():
+                    await self.browser.stop_account(acc, f"rảnh {minutes} phút, tiết kiệm RAM")
 
     @staticmethod
     def _maintenance():

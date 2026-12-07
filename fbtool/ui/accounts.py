@@ -5,16 +5,17 @@ from tkinter import messagebox, ttk
 from .common import COLORS, STATUS_LABEL, ago, scrolled_tree, sync_tree
 from .dialogs import AddAccountDialog, HistoryDialog, ImageViewer, SettingsDialog
 
+ACTIONS = [("check", "Check ngay"), ("fix", "Fix (đăng nhập)"), ("enable", "Bật lại"),
+           ("evidence", "Bằng chứng"), ("history", "Lịch sử"), ("settings", "Cấu hình")]
+
 
 class AccountsView(ttk.LabelFrame):
     def __init__(self, parent, app):
         super().__init__(parent, text="Tài khoản", padding=8)
         self.app, self.svc = app, app.svc
         self.rows: dict[str, dict] = {}
-        self.tree = scrolled_tree(self, [
-            ("acc", "Tài khoản", 110, "w"), ("status", "Trạng thái", 170, "w"), ("browser", "Trình duyệt", 95, "w"),
-            ("checked", "Check gần nhất", 120, "w"), ("next", "Lần tới", 110, "w"), ("cross", "Check chéo", 200, "w"),
-            ("queue", "Hàng chờ", 90, "center"), ("note", "Ghi chú", 300, "w")], height=5)
+        self.tree = scrolled_tree(self, [("name", "Tài khoản", 260, "w"), ("status", "Trạng thái", 260, "w"),
+                                         ("checked", "Kiểm tra lúc", 160, "w")], height=5)
         self.tree.tag_configure("ok", foreground=COLORS["ok"])
         self.tree.tag_configure("warn", foreground=COLORS["warn"])
         self.tree.tag_configure("err", foreground=COLORS["err"], background=COLORS["blocked_bg"])
@@ -23,15 +24,13 @@ class AccountsView(ttk.LabelFrame):
         bar.pack(side="bottom", fill="x", pady=(6, 0))  # pack trước bảng để không bị đẩy khuất khi thiếu chỗ
         self.tree.container.pack(fill="both", expand=True)
         self.buttons = {}
-        for key, text in [("check", "Check"), ("fix", "Fix (đăng nhập)"), ("enable", "Bật lại"),
-                          ("evidence", "Bằng chứng"), ("history", "Lịch sử"), ("settings", "Cấu hình")]:
+        for key, text in ACTIONS:
             self.buttons[key] = ttk.Button(bar, text=text, command=lambda k=key: self.action(k))
             self.buttons[key].pack(side="left", padx=(0, 4))
-        ttk.Button(bar, text="+ Thêm acc", command=self.add_account).pack(side="right")
+        ttk.Button(bar, text="+ Thêm tài khoản", command=self.add_account).pack(side="right")
 
         self.menu = tk.Menu(self, tearoff=False)
-        for key, text in [("check", "Check ngay"), ("fix", "Fix (đăng nhập)"), ("enable", "Bật lại"),
-                          ("evidence", "Xem bằng chứng"), ("history", "Lịch sử"), ("settings", "Cấu hình…")]:
+        for key, text in ACTIONS:
             self.menu.add_command(label=text, command=lambda k=key: self.action(k))
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_buttons())
         self.tree.bind("<Double-1>", lambda _e: self.action("settings"))
@@ -43,18 +42,18 @@ class AccountsView(ttk.LabelFrame):
         self.rows = {a["account"]: a for a in accs}
         out = []
         for a in accs:
-            status = STATUS_LABEL.get(a["status"], a["status"]) + (" · tắt" if a["disabled"] else "")
-            if a["busy"]:
-                status += " · bận"
-            tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" else "warn")
-            hc = a["health_config"]
-            note = a["last_error"] or (f"⚠ {a['evidence_text'][:120]}" if a["evidence_text"] else "")
             if a["login_window_open"]:
-                note = "Đang mở cửa sổ đăng nhập — đăng nhập xong thì đóng tab"
-            out.append((a["account"], (
-                a["account"], status, "đang mở" if a["browser_running"] else "tắt", ago(a["last_checked"]),
-                ago(a["next_check_at"]) if hc["enabled"] else "tắt tự động", a["cross_check_summary"] or "—",
-                a["queued"], note), (tag,)))
+                status = "Đang mở cửa sổ đăng nhập — đăng nhập xong thì đóng tab"
+            else:
+                status = STATUS_LABEL.get(a["status"], a["status"])
+                if a["disabled"] and a["status"] not in ("no_profile", "duplicate"):
+                    status += " · đã tắt"
+                elif a["busy"]:
+                    status += " · đang chạy"
+                elif a["queued"]:
+                    status += f" · {a['queued']} job chờ"
+            tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" else "warn")
+            out.append((a["account"], (a["label"], status, ago(a["last_checked"])), (tag,)))
         sync_tree(self.tree, out)
         self._update_buttons()
 
@@ -71,9 +70,8 @@ class AccountsView(ttk.LabelFrame):
             "evidence": a and a["evidence_screenshot"],
             "history": a, "settings": a,
         }
-        for k, b in self.buttons.items():
-            b.state(["!disabled"] if state[k] else ["disabled"])
-        for i, k in enumerate(["check", "fix", "enable", "evidence", "history", "settings"]):
+        for i, (k, _t) in enumerate(ACTIONS):
+            self.buttons[k].state(["!disabled"] if state[k] else ["disabled"])
             self.menu.entryconfigure(i, state="normal" if state[k] else "disabled")
 
     def _popup(self, e):
@@ -87,43 +85,45 @@ class AccountsView(ttk.LabelFrame):
         a = self.selected()
         if not a:
             return
-        acc, run = a["account"], self.app.runner.run
+        acc, name, run = a["account"], a["label"], self.app.runner.run
         if key == "check":
-            run(self.svc.check_now(acc), lambda _r: self.app.flash(f"Đã xếp lịch health check cho {acc}"))
+            run(self.svc.check_now(acc), lambda _r: self.app.flash(f"Đã xếp lịch kiểm tra {name}"))
         elif key == "fix":
             run(self.svc.fix(acc), lambda _r: self.app.flash(
-                f"Đang mở trình duyệt của {acc} — đăng nhập xong thì đóng tab Facebook đó"))
+                f"Đang mở trình duyệt của {name} — đăng nhập xong thì đóng tab Facebook đó"))
         elif key == "enable":
-            run(self.svc.enable(acc), lambda _r: self.app.flash(f"Đã bật lại {acc}, đang health check"))
+            run(self.svc.enable(acc), lambda _r: self.app.flash(f"Đã bật lại {name}, đang kiểm tra"))
         elif key == "evidence" and a["evidence_screenshot"]:
             ImageViewer(self, a["evidence_screenshot"])
         elif key == "history":
-            HistoryDialog(self, acc, self.svc.health_history(acc), self.svc.cross_history(acc))
+            HistoryDialog(self, name, self.svc.health_history(acc), self.svc.cross_history(acc), self.svc.labels())
         elif key == "settings":
             SettingsDialog(self, a, self._save_settings, self._delete)
         self.app.refresh_soon()
 
-    def _save_settings(self, acc, enabled, interval, prejob, steps, url, dlg):
+    def _save_settings(self, acc, values: dict, dlg):
         def ok(_r):
             dlg.destroy()
-            self.app.flash(f"Đã lưu cấu hình {acc}")
+            self.app.flash("Đã lưu cấu hình")
             self.app.refresh_soon()
-        self.app.runner.run(self.svc.save_settings(acc, enabled, interval, prejob, steps, url), ok, parent=dlg)
+        self.app.runner.run(self.svc.save_settings(acc, **values), ok, parent=dlg)
 
     def _delete(self, acc, keep_profile, dlg):
+        name = self.rows.get(acc, {}).get("label", acc)
+
         def ok(_r):
             dlg.destroy()
-            self.app.flash(f"Đã xóa {acc}")
+            self.app.flash(f"Đã xóa {name}")
             self.app.refresh_soon()
-        self.app.flash(f"Đang xóa {acc} (chờ job đang chạy dừng)…")
+        self.app.flash(f"Đang xóa {name} (chờ job đang chạy dừng)…")
         self.app.runner.run(self.svc.delete_account(acc, keep_profile), ok, parent=dlg)
 
     def add_account(self):
-        def submit(acc, url, dlg):
-            def ok(_r):
+        def submit(display_name, url, dlg):
+            def ok(_acc):
                 dlg.destroy()
                 self.app.refresh_soon()
-                messagebox.showinfo("Thêm tài khoản", f"Đã thêm {acc}. Chọn acc rồi bấm 'Fix (đăng nhập)' để đăng nhập.",
-                                    parent=self)
-            self.app.runner.run(self.svc.add_account(acc, url), ok, parent=dlg)
+                messagebox.showinfo("Thêm tài khoản", "Đã thêm. Chọn tài khoản mới rồi bấm 'Fix (đăng nhập)' để "
+                                                      "đăng nhập Facebook — tên sẽ tự lấy từ Facebook.", parent=self)
+            self.app.runner.run(self.svc.add_account(display_name, url), ok, parent=dlg)
         AddAccountDialog(self, submit)

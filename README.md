@@ -14,8 +14,17 @@ Bấm X chỉ thu app xuống khay hệ thống (job vẫn chạy); thoát hẳn
 Gỡ cài đặt trong Settings → Apps; bộ gỡ hỏi có xóa luôn dữ liệu (`%APPDATA%\FBCommentTool`) không.
 
 Lần đầu mọi acc ở trạng thái "Chưa đăng nhập" → chọn acc → **Fix (đăng nhập)** → đăng nhập Facebook trong cửa sổ
-trình duyệt vừa mở rồi **đóng tab đó** → tool tự health check (gồm kiểm tra trùng tài khoản FB).
-Điền `profile_url` trong **Cấu hình** của từng acc để dùng check chéo.
+trình duyệt vừa mở rồi **đóng tab (hoặc cửa sổ) đó** → tool tự kiểm tra (gồm kiểm tra trùng tài khoản FB)
+và lấy tên Facebook làm tên hiển thị. Đổi tên tự đặt hoặc điền link trang cá nhân (cho kiểm tra chéo) trong **Cấu hình**.
+
+Gửi comment: tick 1 hoặc nhiều tài khoản ("Tất cả"), dán link + nội dung → mỗi tài khoản 1 job.
+Link nhận cả bài viết (nhóm / trang / cá nhân) và reel (`facebook.com/reel/...`, `fb.watch/...`); với reel tool tự bấm
+nút Bình luận ở thanh bên video để mở khung comment.
+Trước khi bấm gửi, tool kiểm tra ô nhập phải khớp đúng nội dung (không thiếu, không bị nhân đôi); không khớp thì xóa ô và báo lỗi.
+Mở thư mục dữ liệu: chuột phải icon khay hệ thống.
+
+Tiết kiệm RAM: trình duyệt của mỗi tài khoản chỉ mở khi có việc (job, kiểm tra, Fix) và tự đóng sau
+`BROWSER_IDLE_CLOSE_MINUTES` phút rảnh (mặc định 3; đặt 0 trong config.json để luôn mở).
 
 ## Build (Git Bash)
 
@@ -61,7 +70,7 @@ fbtool/
   selftest.py             --selftest
   core/                   chạy trên 1 event loop asyncio ở luồng nền
     runtime.py            vòng đời core: khởi động, cập nhật, tải Camoufox, tắt êm
-    service.py            thao tác nghiệp vụ UI gọi (tạo job, fix, export...)
+    service.py            thao tác nghiệp vụ UI gọi (tạo job, fix, cấu hình acc...)
     manager.py            queue + worker + scheduler từng acc, comment job, retry, uncertain
     browser.py            1 persistent context Camoufox / acc, đảm bảo binary
     health.py             health check, 2 lần liên tiếp mới chốt hạn chế, chống trùng tài khoản FB

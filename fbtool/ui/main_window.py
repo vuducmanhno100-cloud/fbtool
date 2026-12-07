@@ -1,5 +1,4 @@
 """Cửa sổ chính. Luồng UI chỉ đọc DB và gửi tác vụ sang core; không bao giờ chờ core (không treo giao diện)."""
-import os
 import queue
 import sys
 import threading
@@ -19,7 +18,7 @@ from .tray import Tray
 
 PHASE_TEXT = {
     "starting": "Đang khởi động…", "update_check": "Đang kiểm tra bản cập nhật…",
-    "browser": "Đang kiểm tra / tải Camoufox (lần đầu cần mạng)…", "ready": "Sẵn sàng",
+    "browser": "Đang kiểm tra / tải Camoufox (lần đầu cần mạng)…", "ready": "",
 }
 
 
@@ -42,7 +41,7 @@ class MainWindow:
         self._closing = False
         self._tray_hint_shown = False
         self._flash_job = None
-        self._versions_shown_for = None
+        self.labels: dict[str, str] = {}  # mã acc → tên hiển thị
 
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -66,9 +65,6 @@ class MainWindow:
         top = ttk.Frame(self.root, padding=(10, 8, 10, 4))
         top.pack(fill="x")
         ttk.Label(top, text=APP_TITLE, style="Title.TLabel").pack(side="left")
-        ttk.Button(top, text="Mở thư mục dữ liệu", command=lambda: winutil.open_path(config.DATA_DIR)).pack(
-            side="left", padx=(16, 4))
-        ttk.Button(top, text="Export dữ liệu", command=self.export).pack(side="left", padx=4)
         self.update_btn = ttk.Button(top, text="Cập nhật", command=self.update_now)
         self.status = ttk.Label(top, text="", style="Muted.TLabel")
         self.status.pack(side="right")
@@ -77,8 +73,6 @@ class MainWindow:
         bottom.pack(side="bottom", fill="x")
         self.flash_lbl = ttk.Label(bottom, text="", style="Info.TLabel")
         self.flash_lbl.pack(side="left")
-        self.ver_lbl = ttk.Label(bottom, text="", style="Muted.TLabel")
-        self.ver_lbl.pack(side="right")
 
         paned = ttk.Panedwindow(self.root, orient="vertical")
         paned.pack(fill="both", expand=True, padx=10, pady=4)
@@ -115,6 +109,8 @@ class MainWindow:
 
     def _tick(self):
         try:
+            if not self.labels:
+                self.labels = self.svc.labels()
             rows = self.svc.events_since(self._last_event)
             if rows:
                 self._last_event = rows[-1]["id"]
@@ -131,9 +127,10 @@ class MainWindow:
 
     def refresh(self):
         accs = self.svc.accounts()
+        self.labels = {a["account"]: a["label"] for a in accs}
         self.accounts.refresh(accs)
         self.compose.refresh(accs)
-        self.jobs.refresh(self.svc.jobs())
+        self.jobs.refresh(self.svc.jobs(), self.labels)
         self._update_status()
         self._refresh_due = False
         self._last_refresh = time.monotonic()
@@ -152,11 +149,6 @@ class MainWindow:
                 self.update_btn.pack(side="right", padx=8)
         elif self.update_btn.winfo_ismapped():
             self.update_btn.pack_forget()
-        if self._versions_shown_for != s["phase"]:
-            self._versions_shown_for = s["phase"]
-            v = self.svc.versions()
-            self.ver_lbl.configure(text=f"v{v['app']} · camoufox {v['camoufox'] or '?'} "
-                                        f"(browser {v['camoufox_browser'] or 'chưa có'}) · playwright {v['playwright'] or '?'}")
 
     def flash(self, msg: str, ms=6000):
         self.flash_lbl.configure(text=msg)
@@ -206,15 +198,6 @@ class MainWindow:
         wait()
 
     # ------------------------------------------------------------ hệ thống
-    def export(self):
-        self.flash("Đang export dữ liệu…", 60000)
-
-        def ok(path):
-            self.flash("Export xong")
-            if messagebox.askyesno("Export dữ liệu", f"Đã lưu:\n{path}\n\nMở thư mục chứa file?", parent=self.root):
-                winutil.open_path(os.path.dirname(path))
-        self.runner.run(self.svc.export_data(), ok)
-
     def update_now(self):
         if messagebox.askyesno("Cập nhật", "Cập nhật ngay? App sẽ chạy nốt task đang dở, tự thoát, cài bản mới "
                                            "rồi mở lại.", parent=self.root):

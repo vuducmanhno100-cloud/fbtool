@@ -50,9 +50,10 @@ DEFAULTS = {
     "STEP_DELAY_SECONDS": 5,
     "ELEMENT_TIMEOUT_SECONDS": 20,
     "PAGE_LOAD_TIMEOUT_SECONDS": 45,
-    "RECHECK_VISIBILITY_MINUTES": 10,
+    "VERIFY_AFTER_MINUTES": 10,  # kiểm tra lại comment + chụp 1 ảnh sau N phút
     "AUTO_START_HEALTH_CHECK": True,
     "AUTO_CLOSE_BROWSER_ON_BLOCK": True,
+    "BROWSER_IDLE_CLOSE_MINUTES": 3,  # đóng trình duyệt rảnh để tiết kiệm RAM; 0 = luôn mở
 
     "DUPLICATE_WINDOW_MINUTES": 60,
     "SHUTDOWN_TIMEOUT": 90,
@@ -171,13 +172,26 @@ def update_account(acc: str, values: dict):
         save()
 
 
-def add_account(acc: str, profile_url: str = ""):
+def next_account_id() -> str:
+    with _lock:
+        n = 1
+        while f"acc{n}" in _cfg["ACCOUNTS"]:
+            n += 1
+        return f"acc{n}"
+
+
+def add_account(acc: str, profile_url: str = "", display_name: str = ""):
     if not ACCOUNT_ID_RE.match(acc):
         raise ValueError("account_id chỉ gồm chữ, số, _ và -, tối đa 32 ký tự")
     with _lock:
         if acc in _cfg["ACCOUNTS"]:
             raise ValueError(f"{acc} đã tồn tại")
-        _cfg["ACCOUNTS"][acc] = {"profile_url": profile_url} if profile_url else {}
+        entry = {}
+        if profile_url:
+            entry["profile_url"] = profile_url
+        if display_name:
+            entry["display_name"] = display_name
+        _cfg["ACCOUNTS"][acc] = entry
         save()
 
 

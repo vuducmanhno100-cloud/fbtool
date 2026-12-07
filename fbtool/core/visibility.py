@@ -1,4 +1,4 @@
-"""Visibility check (phát hiện ghosting) + check chéo giữa các acc."""
+"""Kiểm tra comment sau khi đăng (1 lần, kèm 1 ảnh chụp; phát hiện bị ẩn) + check chéo giữa các acc."""
 import asyncio
 from datetime import datetime
 
@@ -19,7 +19,10 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
             return "unverified", None, f"{checker} bị {kind}"
         if await fb.content_unavailable(page):
             return "unverified", await fb.screenshot(page, tag), f"{checker} không xem được bài (chưa join group?)"
-        if await fb.needs_join_group(page):
+        if fb.is_reel(page.url):
+            if not await fb.open_comments(page):
+                return "unverified", await fb.screenshot(page, tag), f"{checker} không mở được khung bình luận reel"
+        elif await fb.needs_join_group(page):
             return "unverified", await fb.screenshot(page, tag), f"{checker} chưa join group"
         await fb.switch_sort_all(page)
         await asyncio.sleep(1)
@@ -33,16 +36,15 @@ async def _look_for_comment(mgr, checker, post_url, text, tag):
 
 
 async def run_visibility(mgr, checker, task):
+    """Chạy VERIFY_AFTER_MINUTES phút sau khi đăng: mở bài, tìm comment, chụp 1 ảnh, cập nhật trạng thái job."""
     job = db.get_job(task["job_id"])
     if not job or job["status"] not in ("done", "uncertain"):
         return
-    is_uncertain = job["status"] == "uncertain"
-    recheck = task.get("recheck")
     jid, poster = job["id"], job["account"]
-
+    who = db.label(checker)
     try:
         result, shot, note = await _look_for_comment(
-            mgr, checker, job["post_url"], job["comment_text"], f"vis_job{jid}_by_{checker}")
+            mgr, checker, job["post_url"], job["comment_text"], f"job{jid}_check_by_{checker}")
     except Exception as e:
         result, shot, note = "unverified", None, f"lỗi: {e}"
 
@@ -50,37 +52,30 @@ async def run_visibility(mgr, checker, task):
         nxt = [c for c in task.get("candidates", []) if mgr.acc_active(c)]
         if nxt and mgr.push_bg(nxt[0], {**task, "candidates": nxt[1:]}):
             return
-        if recheck:
-            ev.info("visibility", f"re-check không thực hiện được ({note})", account=poster, job_id=jid)
-            return
-        db.update_job(jid, visibility="unverified", visibility_checked_by=checker)
-        ev.warn("visibility", f"visibility_unverified: {note} — tự kiểm tra tay",
+        db.update_job(jid, visibility="unverified", visibility_checked_by=checker, screenshot=shot or job["screenshot"])
+        ev.warn("visibility", f"không kiểm tra được comment: {note} — tự kiểm tra tay",
                 account=poster, job_id=jid, screenshot=shot)
         return
 
-    if is_uncertain and result == "visible":
-        db.update_job(jid, status="done", visibility="visible", visibility_checked_by=checker,
-                      error=f"[verified visible by {checker}] " + (job["error"] or ""))
-        ev.info("visibility", f"uncertain → done (comment thấy bởi {checker})",
-                account=poster, job_id=jid, screenshot=shot)
-        return
-
-    old = job["visibility"]
-    db.update_job(jid, visibility=result, visibility_checked_by=checker)
-    label = "re-check " if recheck else ""
-    if result == "hidden":
-        if is_uncertain:
-            ev.warn("visibility", f"{label}{checker} không thấy comment — job uncertain, nhiều khả năng "
-                                  f"CHƯA đăng (không phải ghosting) · xem screenshot + tự kiểm tra",
+    fields = dict(visibility=result, visibility_checked_by=checker)
+    if shot:
+        fields["screenshot"] = shot
+    if job["status"] == "uncertain" and result == "visible":
+        fields.update(status="done", error=None)
+        ev.info("visibility", f"chưa chắc → đã đăng ✓ ({who} thấy comment)", account=poster, job_id=jid, screenshot=shot)
+    elif result == "hidden":
+        if job["status"] == "uncertain":
+            ev.warn("visibility", f"{who} không thấy comment — nhiều khả năng CHƯA đăng · xem ảnh + tự kiểm tra",
                     account=poster, job_id=jid, screenshot=shot)
-        else:
-            ev.error("visibility", f"ghosting_detected: {label}acc {checker} không thấy comment",
+        elif checker == poster:
+            ev.error("visibility", "comment không còn trên bài (bị xóa hoặc đang chờ duyệt)",
                      account=poster, job_id=jid, screenshot=shot)
+        else:
+            ev.error("visibility", f"comment bị ẩn: {who} không thấy comment", account=poster, job_id=jid,
+                     screenshot=shot)
     else:
-        msg = f"{label}visibility = visible (checked by {checker})"
-        if recheck and old == "hidden":
-            msg += " — trước đó hidden"
-        ev.info("visibility", msg, account=poster, job_id=jid, screenshot=shot)
+        ev.info("visibility", f"comment hiển thị ✓ (kiểm tra bởi {who})", account=poster, job_id=jid, screenshot=shot)
+    db.update_job(jid, **fields)
 
 
 def schedule_cross_checks(mgr):

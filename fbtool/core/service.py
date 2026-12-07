@@ -3,16 +3,10 @@
 - Hàm async (thay đổi trạng thái): chạy trên event loop của core qua runtime.submit().
 - Hàm đọc (snapshot, list...): đọc thẳng DB, gọi được từ luồng UI.
 Lỗi nghiệp vụ ném ServiceError với thông báo hiển thị được cho người dùng."""
-import asyncio
-import os
 import shutil
-import tempfile
-import zipfile
 from datetime import datetime, timedelta
-from importlib.metadata import PackageNotFoundError, version
 from urllib.parse import urlparse
 
-from .. import __version__ as APP_VERSION
 from .. import config, winutil
 from . import db, login, updater
 from . import events as ev
@@ -32,7 +26,8 @@ class ServiceError(Exception):
 def is_fb_url(url: str) -> bool:
     u = urlparse(url)
     host = (u.hostname or "").lower()
-    return u.scheme in ("http", "https") and (host == "facebook.com" or host.endswith(".facebook.com"))
+    return u.scheme in ("http", "https") and (
+        host in ("facebook.com", "fb.watch") or host.endswith((".facebook.com", ".fb.watch")))
 
 
 class Service:
@@ -68,12 +63,21 @@ class Service:
             raise ServiceError("cửa sổ đăng nhập của acc này đang mở — đóng tab đó trước")
 
     # ------------------------------------------------------------ đọc (luồng UI)
+    @staticmethod
+    def label(acc: str, st: dict | None = None) -> str:
+        return config.account_raw(acc).get("display_name") or (st or db.get_acc(acc)).get("fb_name") or acc
+
+    def labels(self) -> dict[str, str]:
+        return {acc: self.label(acc) for acc in config.accounts()}
+
     def accounts(self) -> list[dict]:
         out = []
         for acc in config.accounts():
             st = db.get_acc(acc)
             rt = self.mgr.rt.get(acc)
             st.update(
+                label=self.label(acc, st),
+                display_name=config.account_raw(acc).get("display_name", ""),
                 health_config=config.health_config(acc),
                 profile_url=config.account_raw(acc).get("profile_url", ""),
                 browser_running=self.browser.is_running(acc),
@@ -110,47 +114,48 @@ class Service:
         return {"phase": self.rt.phase, "error": self.rt.error, "update": self.mgr.update_info,
                 "frozen": config.FROZEN, "install_mode": winutil.install_mode()}
 
-    @staticmethod
-    def versions() -> dict:
-        out = {"app": APP_VERSION}
-        for pkg in ("camoufox", "playwright"):
-            try:
-                out[pkg] = version(pkg)
-            except PackageNotFoundError:
-                out[pkg] = None
-        try:
-            from camoufox.pkgman import installed_verstr
-            out["camoufox_browser"] = installed_verstr()
-        except Exception:
-            out["camoufox_browser"] = None
-        return out
-
     # ------------------------------------------------------------ jobs (core loop)
     async def create_job(self, account, post_url, comment_text, force=False) -> int:
         self._check_running()
         self._require_acc(account)
         url, text = (post_url or "").strip(), (comment_text or "").strip()
         if len(url) > MAX_URL or not is_fb_url(url):
-            raise ServiceError("Link bài viết phải là link facebook.com")
+            raise ServiceError("Link phải là bài viết / reel trên facebook.com (hoặc fb.watch)", code="invalid")
         if not text:
-            raise ServiceError("Nội dung comment trống")
+            raise ServiceError("Nội dung comment trống", code="invalid")
         if len(text) > MAX_COMMENT:
-            raise ServiceError(f"Comment dài quá {MAX_COMMENT} ký tự")
+            raise ServiceError(f"Comment dài quá {MAX_COMMENT} ký tự", code="invalid")
         st = db.get_acc(account)
+        name = self.label(account, st)
         if self.mgr.is_blocked(account):
-            raise ServiceError(f"{account} đang {st['status']}" + (" (đã tắt)" if st["disabled"] else ""),
+            raise ServiceError(f"{name} đang {st['status']}" + (" (đã tắt)" if st["disabled"] else ""),
                                code="account_blocked")
         if not force:
             dup = db.find_duplicate(account, url, config.get("DUPLICATE_WINDOW_MINUTES"))
             if dup:
-                raise ServiceError(f"{account} đã/đang comment bài này (job #{dup['id']}, {dup['status']})",
+                raise ServiceError(f"{name} đã/đang comment bài này (job #{dup['id']}, {dup['status']})",
                                    code="duplicate", job_id=dup["id"])
         if db.count_queued(account) >= config.get("COMMENT_QUEUE_MAX"):
-            raise ServiceError(f"{account} đang có {config.get('COMMENT_QUEUE_MAX')} job chờ, vui lòng đợi")
+            raise ServiceError(f"{name} đang có {config.get('COMMENT_QUEUE_MAX')} job chờ, vui lòng đợi")
         job_id = db.create_job(account, url, text)
         ev.info("job", "tạo job" + (" (force)" if force else ""), account=account, job_id=job_id)
         self.mgr.refill(account)
         return job_id
+
+    async def create_jobs(self, accounts: list[str], post_url, comment_text, force=False) -> dict:
+        """Cùng 1 comment cho nhiều acc. Lỗi chung (link / nội dung) ném ngay; lỗi riêng từng acc gom lại.
+        Trả {"created": [(acc, job_id)], "duplicates": [(acc, lỗi)], "errors": [(acc, lỗi)]}."""
+        if not accounts:
+            raise ServiceError("Chưa chọn tài khoản nào")
+        out = {"created": [], "duplicates": [], "errors": []}
+        for acc in accounts:
+            try:
+                out["created"].append((acc, await self.create_job(acc, post_url, comment_text, force)))
+            except ServiceError as e:
+                if e.code == "invalid":  # link / nội dung sai: giống nhau cho mọi acc
+                    raise
+                out["duplicates" if e.code == "duplicate" else "errors"].append((acc, str(e)))
+        return out
 
     async def cancel_job(self, job_id):
         if not db.cancel_job(job_id, "user_cancelled"):
@@ -196,8 +201,8 @@ class Service:
         except ProfileMissing as e:
             raise ServiceError(str(e))
 
-    async def save_settings(self, acc, enabled: bool, interval_minutes: int, pre_job_minutes: int,
-                            steps: list[str], profile_url: str):
+    async def save_settings(self, acc, display_name: str, enabled: bool, interval_minutes: int,
+                            pre_job_minutes: int, steps: list[str], profile_url: str):
         self._require_acc(acc)
         if interval_minutes < 30:
             raise ServiceError("Chu kỳ health check tối thiểu 30 phút")
@@ -206,7 +211,7 @@ class Service:
         profile_url = (profile_url or "").strip()
         if profile_url and not is_fb_url(profile_url):
             raise ServiceError("profile_url phải là link facebook.com")
-        vals = dict(enabled=bool(enabled), interval_minutes=int(interval_minutes),
+        vals = dict(display_name=(display_name or "").strip()[:80], enabled=bool(enabled), interval_minutes=int(interval_minutes),
                     check_before_job_if_older_than_minutes=int(pre_job_minutes),
                     steps=[s for s in steps if s in config.HEALTH_STEPS] or ["me"], profile_url=profile_url)
         old = config.health_config(acc)
@@ -216,67 +221,34 @@ class Service:
             db.update_acc(acc, next_check_at=db.ts(datetime.now() + timedelta(minutes=hc["interval_minutes"])))
         ev.info("account", f"cập nhật cấu hình: {vals}", account=acc)
 
-    async def add_account(self, acc, profile_url=""):
+    async def add_account(self, display_name="", profile_url="") -> str:
+        """Mã acc (tên thư mục profile) tự sinh acc1, acc2...; người dùng chỉ thấy tên hiển thị."""
         self._check_running()
-        acc, profile_url = (acc or "").strip(), (profile_url or "").strip()
+        display_name, profile_url = (display_name or "").strip()[:80], (profile_url or "").strip()
         if profile_url and not is_fb_url(profile_url):
             raise ServiceError("profile_url phải là link facebook.com")
+        acc = config.next_account_id()
         try:
-            config.add_account(acc, profile_url)
+            config.add_account(acc, profile_url, display_name)
         except ValueError as e:
             raise ServiceError(str(e))
         await self.mgr.add_account(acc)
-        ev.info("account", "thêm acc — bấm [Fix] để đăng nhập", account=acc)
+        ev.info("account", f"thêm acc {display_name or acc} — bấm [Fix] để đăng nhập", account=acc)
+        return acc
 
     async def delete_account(self, acc, keep_profile=True):
         self._require_acc(acc)
         self._require_login_closed(acc)
+        name = self.label(acc)
         db.cancel_queued_for_account(acc, "account_removed")
         await self.mgr.remove_account(acc)
         config.remove_account(acc)
         db.delete_account_rows(acc)
         if not keep_profile:
             shutil.rmtree(self.browser.profile_dir(acc), ignore_errors=True)
-        ev.warn("account", f"đã xóa acc khỏi tool (giữ profile: {keep_profile})", account=acc)
+        ev.warn("account", f"đã xóa {name} khỏi tool (giữ profile: {keep_profile})", account=acc)
 
     # ------------------------------------------------------------ hệ thống (core loop)
-    async def export_data(self) -> str:
-        out = os.path.join(winutil.desktop_dir(), f"FBCommentTool_backup_{datetime.now():%Y%m%d_%H%M%S}.zip")
-        held, busy, closed = [], [], []
-        # Firefox khóa file profile khi đang chạy → tạm đóng browser của acc đang rảnh
-        for acc, rt in list(self.mgr.rt.items()):
-            try:
-                await asyncio.wait_for(rt.page_lock.acquire(), timeout=1.0)
-                held.append(acc)
-            except asyncio.TimeoutError:
-                busy.append(acc)
-        for acc in held:
-            if self.browser.is_running(acc):
-                await self.browser.stop_account(acc)
-                closed.append(acc)
-        try:
-            skipped = await asyncio.to_thread(_zip_data_dir, out)
-        finally:
-            for acc in closed:
-                if acc in self.mgr.rt and not db.get_acc(acc)["disabled"]:
-                    try:
-                        await self.browser.start_account(acc)
-                    except Exception as e:
-                        ev.warn("system", f"không mở lại được browser sau export: {e}", account=acc)
-            for acc in held:
-                rt = self.mgr.rt.get(acc)
-                if rt and rt.page_lock.locked():
-                    rt.page_lock.release()
-        msg = f"Export data → {out}"
-        if closed:
-            msg += f" (tạm đóng {len(closed)} browser)"
-        if busy:
-            msg += f" — BỎ QUA {len(busy)} acc đang bận ({', '.join(busy)}): session có thể không đầy đủ"
-        if skipped:
-            msg += f" — bỏ qua {skipped} file bị khóa"
-        ev.info("system", msg)
-        return out
-
     async def update_now(self):
         self._check_running()
         if not config.FROZEN:
@@ -286,28 +258,3 @@ class Service:
             raise ServiceError("Đang dùng bản mới nhất")
         if not await updater.apply(self.mgr, self.rt.request_exit, info):
             raise ServiceError("Cập nhật không thực hiện được — xem nhật ký")
-
-
-_EXPORT_SKIP_DIRS = {"update"}
-_EXPORT_SKIP_FILES = {os.path.basename(config.DB_PATH) + s for s in ("", "-wal", "-shm")} | {"app.lock"}
-
-
-def _zip_data_dir(out: str) -> int:
-    skipped = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        snap = os.path.join(tmp, os.path.basename(config.DB_PATH))
-        db.backup_to(snap)  # bản sao nhất quán, gồm cả phần còn trong WAL
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-            z.write(snap, os.path.basename(config.DB_PATH))
-            for root, dirs, files in os.walk(config.DATA_DIR):
-                if root == config.DATA_DIR:
-                    dirs[:] = [d for d in dirs if d not in _EXPORT_SKIP_DIRS]
-                for f in files:
-                    if root == config.DATA_DIR and f in _EXPORT_SKIP_FILES:
-                        continue
-                    p = os.path.join(root, f)
-                    try:
-                        z.write(p, os.path.relpath(p, config.DATA_DIR))
-                    except OSError:
-                        skipped += 1
-    return skipped

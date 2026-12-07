@@ -1,15 +1,35 @@
-"""Mỗi account = 1 AsyncCamoufox persistent context, profile cố định
-%APPDATA%\\FBCommentTool\\profiles\\<account_id>.
-Binary Camoufox không đóng gói vào bản cài mà nằm trong cache của camoufox
-(%LOCALAPPDATA%\\camoufox) để cập nhật độc lập, bản cài nhỏ gọn."""
+"""Mỗi account = 1 persistent context Camoufox, profile cố định %APPDATA%\\FBCommentTool\\profiles\\<account_id>.
+
+Tiết kiệm RAM:
+- 1 tiến trình Playwright (node) dùng chung cho mọi acc thay vì mỗi acc 1 cái.
+- Trình duyệt chỉ mở khi có việc; rảnh quá BROWSER_IDLE_CLOSE_MINUTES thì manager tự đóng.
+- Firefox chạy 1 tiến trình nội dung, cache RAM nhỏ, không tự phát video.
+Binary Camoufox không đóng gói vào bản cài mà nằm trong cache của camoufox (%LOCALAPPDATA%\\camoufox)."""
 import asyncio
 import os
+import time
 
-from camoufox.async_api import AsyncCamoufox
-from playwright.async_api import BrowserContext, Page
+from camoufox.async_api import AsyncNewBrowser
+from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
 from .. import config
 from . import events as ev
+
+# Thiết lập Firefox giảm RAM (không ảnh hưởng thao tác comment)
+LOW_MEMORY_PREFS = {
+    "fission.autostart": False,               # không tách mỗi site 1 tiến trình
+    "dom.ipc.processCount": 1,
+    "dom.ipc.processCount.webIsolated": 1,
+    "browser.cache.memory.capacity": 32768,   # KB
+    "browser.sessionhistory.max_entries": 5,
+    "browser.sessionhistory.max_total_viewers": 0,
+    "browser.sessionstore.max_tabs_undo": 0,
+    "browser.sessionstore.resume_from_crash": False,
+    "media.autoplay.default": 5,              # chặn tự phát video / âm thanh
+    "media.autoplay.blocking_policy": 2,
+    "network.prefetch-next": False,
+    "network.dns.disablePrefetch": True,
+}
 
 
 class ProfileMissing(Exception):
@@ -38,10 +58,12 @@ def ensure_browser() -> tuple[str, bool]:
 
 class BrowserManager:
     def __init__(self):
-        self._cms: dict[str, AsyncCamoufox] = {}
+        self._pw: Playwright | None = None
+        self._pw_lock = asyncio.Lock()
         self._contexts: dict[str, BrowserContext] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
-        self._tasks: set[asyncio.Task] = set()
+        self._leased: dict[str, set[Page]] = {}   # tab đang được job / check sử dụng
+        self._last_used: dict[str, float] = {}
         self.ready = False  # True khi đã có binary Camoufox
 
     @staticmethod
@@ -53,6 +75,20 @@ class BrowserManager:
 
     def is_running(self, acc: str) -> bool:
         return acc in self._contexts
+
+    def idle_seconds(self, acc: str) -> float:
+        if self._leased.get(acc):
+            return 0.0
+        return time.monotonic() - self._last_used.get(acc, time.monotonic())
+
+    def _touch(self, acc):
+        self._last_used[acc] = time.monotonic()
+
+    async def _playwright(self) -> Playwright:
+        async with self._pw_lock:
+            if self._pw is None:
+                self._pw = await async_playwright().start()
+            return self._pw
 
     async def start_account(self, acc: str, create_profile: bool = False) -> BrowserContext:
         if not self.ready:
@@ -66,18 +102,18 @@ class BrowserManager:
                 if not create_profile:
                     raise ProfileMissing(f"thiếu thư mục profile {pdir}")
                 os.makedirs(pdir, exist_ok=True)
-
-            cm = AsyncCamoufox(
-                headless=False,
-                persistent_context=True,
-                user_data_dir=pdir,
-                locale="vi-VN",
-                humanize=True,
-                block_webrtc=True,
-                disable_coop=True,
-            )
             try:
-                ctx = await cm.__aenter__()
+                ctx = await AsyncNewBrowser(
+                    await self._playwright(),
+                    headless=False,
+                    persistent_context=True,
+                    user_data_dir=pdir,
+                    locale="vi-VN",
+                    humanize=True,
+                    block_webrtc=True,
+                    disable_coop=True,
+                    firefox_user_prefs=LOW_MEMORY_PREFS,
+                )
             except Exception as e:
                 msg = str(e).lower()
                 if "lock" in msg or "already running" in msg or "in use" in msg:
@@ -93,53 +129,56 @@ class BrowserManager:
                     await p.close()
                 except Exception:
                     pass
-
-            self._cms[acc] = cm
             self._contexts[acc] = ctx
-            ev.info("system", "đã mở Camoufox", account=acc)
+            self._touch(acc)
+            ev.info("system", "đã mở trình duyệt", account=acc)
             return ctx
 
     def _on_closed(self, acc):
-        """Browser bị user tắt tay hoặc crash (stop_account đã pop trước nên không vào đây)."""
-        if self._contexts.pop(acc, None) is None:
-            return
-        cm = self._cms.pop(acc, None)
-        if cm is not None:
-            async def cleanup():
-                try:
-                    await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5)
-                except Exception:
-                    pass
-            try:
-                t = asyncio.get_running_loop().create_task(cleanup())
-                self._tasks.add(t)
-                t.add_done_callback(self._tasks.discard)
-            except RuntimeError:
-                pass
-        ev.warn("system", "browser đã đóng (bị tắt tay hoặc crash)", account=acc)
+        """Trình duyệt bị user tắt tay hoặc crash (stop_account đã pop trước nên không vào đây)."""
+        self._leased.pop(acc, None)
+        if self._contexts.pop(acc, None) is not None:
+            ev.warn("system", "trình duyệt đã đóng (bị tắt tay hoặc crash)", account=acc)
 
     async def new_page(self, acc: str) -> Page:
+        """Dùng lại tab đang rảnh (vd tab trống có sẵn khi mở trình duyệt) thay vì mở thêm cửa sổ.
+        Tab được trả lại khi caller page.close()."""
         ctx = self._contexts.get(acc) or await self.start_account(acc)
-        return await ctx.new_page()
+        leased = self._leased.setdefault(acc, set())
+        page = next((p for p in ctx.pages if p not in leased and not p.is_closed()), None) or await ctx.new_page()
+        leased.add(page)
+
+        def release(p):
+            leased.discard(p)
+            self._touch(acc)
+        page.once("close", release)
+        self._touch(acc)
+        return page
 
     async def cookies(self, acc: str):
         ctx = self._contexts.get(acc)
         return await ctx.cookies("https://www.facebook.com") if ctx else []
 
-    async def stop_account(self, acc: str):
-        self._contexts.pop(acc, None)
-        cm = self._cms.pop(acc, None)
-        if cm is None:
+    async def stop_account(self, acc: str, reason: str = ""):
+        self._leased.pop(acc, None)
+        ctx = self._contexts.pop(acc, None)
+        if ctx is None:
             return
         try:
-            await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=15)
+            await asyncio.wait_for(ctx.close(), timeout=15)
         except asyncio.TimeoutError:
-            ev.warn("system", "đóng browser quá 15s — có thể còn chạy ngầm, kiểm tra Task Manager "
+            ev.warn("system", "đóng trình duyệt quá 15s — có thể còn chạy ngầm, kiểm tra Task Manager "
                               "nếu lần sau báo profile bị khóa", account=acc)
         except Exception:
             pass
-        ev.info("system", "đã đóng Camoufox", account=acc)
+        ev.info("system", "đã đóng trình duyệt" + (f" ({reason})" if reason else ""), account=acc)
 
     async def stop(self):
         for acc in list(self._contexts):
             await self.stop_account(acc)
+        if self._pw is not None:
+            try:
+                await asyncio.wait_for(self._pw.stop(), timeout=10)
+            except Exception:
+                pass
+            self._pw = None

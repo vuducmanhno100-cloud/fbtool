@@ -32,7 +32,8 @@ class LogView(ttk.Frame):
         at_bottom = self.text.yview()[1] > 0.98
         self.text.configure(state="normal")
         for e in rows:
-            who = " ".join(p for p in (e["account"], f"job #{e['job_id']}" if e["job_id"] else None) if p)
+            acc = self.app.labels.get(e["account"], e["account"]) if e["account"] else None
+            who = " ".join(p for p in (acc, f"job #{e['job_id']}" if e["job_id"] else None) if p)
             self.text.insert("end", f"[{e['created_at'][5:16]}] ", ("time",))
             self.text.insert("end", (who + ": " if who else "") + e["message"], (e["level"],))
             if e["screenshot"]:

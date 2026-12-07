@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import time
+from urllib.parse import urlparse
 
 from playwright.async_api import Page
 
@@ -16,6 +17,33 @@ COMMENT_BOX_SELECTORS = [
     'div[role="textbox"][contenteditable="true"][aria-placeholder*="bình luận" i]',
     'form div[role="textbox"][contenteditable="true"]',
 ]
+
+# Nút Bình luận của reel — nhãn lấy từ DOM thật (12/2026), giống nhau ở cả reel dọc lẫn tab Reels (ngang):
+#   aria-label="Bình luận, 13 bình luận"   role="button"   (cột nút bên phải video: Thích / Bình luận / Chia sẻ / ...)
+# Giao diện tiếng Anh: "Comment, 13 comments". Reel chưa có bình luận có thể chỉ là "Bình luận".
+# Nếu có nhiều nút khớp (vd bài viết nằm phía sau reel), lấy nút đang hiển thị nằm bên phải nhất.
+REEL_COMMENT_LABEL = r"^(Bình luận|Comment)(,|$)"
+_REEL_COMMENT_BUTTON_JS = """
+(pattern) => {
+  const want = new RegExp(pattern, 'i');
+  const visible = el => {
+    const r = el.getBoundingClientRect(), st = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight && r.right > 0 &&
+           r.left < innerWidth && st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const cands = [...document.querySelectorAll('[role="button"][aria-label]')]
+    .filter(el => want.test(el.getAttribute('aria-label').trim()) && visible(el));
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
+  const r = cands[0].getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2, label: cands[0].getAttribute('aria-label')};
+}
+"""
+
+_TEXTBOX_VISIBLE_JS = """
+() => [...document.querySelectorAll('div[role="textbox"][contenteditable="true"]')]
+  .some(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top < innerHeight; })
+"""
 
 SORT_MENU_TEXTS = ["Most relevant", "Phù hợp nhất", "Top comments", "Bình luận hàng đầu"]
 SORT_ALL_TEXTS = ["All comments", "Tất cả bình luận", "Newest", "Mới nhất"]
@@ -30,6 +58,11 @@ def key_fragment(text: str, limit: int = 80) -> str:
     và cắt comment dài bằng 'Xem thêm', nên không dò cả đoạn nhiều dòng)."""
     lines = [normalize(l) for l in (text or "").splitlines()]
     return max(lines, key=len, default="")[:limit]
+
+
+def is_reel(url: str) -> bool:
+    u = urlparse(url)
+    return u.path.lower().startswith(("/reel/", "/reels/")) or (u.hostname or "").lower().endswith("fb.watch")
 
 
 def url_kind(url: str) -> str | None:
@@ -74,6 +107,53 @@ def find_pattern(text: str, patterns: list[str]) -> str | None:
     return None
 
 
+async def _textbox_visible(page: Page) -> bool:
+    try:
+        return bool(await page.evaluate(_TEXTBOX_VISIBLE_JS))
+    except Exception:
+        return False
+
+
+async def _wait_textbox(page: Page, seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if await _textbox_visible(page):
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
+async def open_comments(page: Page) -> bool:
+    """Reel: ô bình luận chỉ hiện sau khi bấm nút Bình luận ở cột nút bên phải video. Bài viết thường: bỏ qua.
+    Dùng page.url (link fb.watch / share đã chuyển hướng về /reel/...). Trả False nếu là reel mà không mở được.
+    Chỉ bấm 1 lần — bấm lại sẽ đóng khung bình luận."""
+    if not is_reel(page.url):
+        return True
+    if await _wait_textbox(page, 2):
+        return True  # khung bình luận đã mở sẵn
+    deadline = time.monotonic() + config.get("ELEMENT_TIMEOUT_SECONDS")
+    while time.monotonic() < deadline:
+        try:
+            pos = await page.evaluate(_REEL_COMMENT_BUTTON_JS, REEL_COMMENT_LABEL)
+        except Exception:
+            pos = None
+        if pos:
+            await page.mouse.click(pos["x"], pos["y"])
+            return await _wait_textbox(page, 8)
+        await asyncio.sleep(1)  # video / cột nút chưa tải xong
+    return False
+
+
+async def _scroll_comments(page: Page):
+    """Bài viết: cuộn cả trang. Reel: bình luận nằm trong khung riêng → đưa chuột vào khung rồi mới cuộn."""
+    if is_reel(page.url):
+        try:
+            await page.locator('div[role="article"]').first.hover(timeout=2000)
+        except Exception:
+            pass
+    await page.mouse.wheel(0, 1500)
+
+
 async def find_comment_box(page: Page):
     deadline = time.monotonic() + config.get("ELEMENT_TIMEOUT_SECONDS")
     while time.monotonic() < deadline:
@@ -92,14 +172,60 @@ async def find_comment_box(page: Page):
     return None
 
 
-async def type_comment(page: Page, text: str):
-    """Dán nội dung (insert_text ~ Ctrl+V). Xuống dòng bằng Shift+Enter để không submit."""
+# Giả lập Ctrl+V: trình soạn thảo của FB (Lexical) đọc clipboardData của sự kiện paste và chèn đúng 1 lần.
+# (keyboard.insert_text trên Firefox bị FB xử lý 2 lần → "con mèocon mèo")
+_PASTE_JS = """
+(text) => {
+  const el = document.activeElement;
+  if (!el || !el.isContentEditable) return false;
+  const dt = new DataTransfer();
+  dt.setData('text/plain', text);
+  el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
+  return true;
+}
+"""
+
+
+async def _box_text(box) -> str:
+    try:
+        return normalize(await box.inner_text())
+    except Exception:
+        return ""
+
+
+async def _clear_box(page: Page, box):
+    await box.click()
+    await page.keyboard.press("Control+A")
+    await page.keyboard.press("Delete")
+
+
+def _matches(got: str, want: str) -> bool:
+    """Ô nhập phải chứa đúng 1 lần nội dung, không thừa đáng kể (chặn bị nhân đôi)."""
+    return bool(want) and got.count(want) == 1 and len(got) <= len(want) + 10
+
+
+async def paste_comment(page: Page, box, text: str) -> bool:
+    """Dán nội dung vào ô comment; thử sự kiện paste trước, không được thì gõ phím.
+    Chỉ trả True khi ô nhập khớp nội dung — False thì ô đã được xóa sạch, KHÔNG được bấm gửi."""
+    want = normalize(text)
     lines = text.split("\n")
-    for i, line in enumerate(lines):
-        if line:
-            await page.keyboard.insert_text(line)
-        if i < len(lines) - 1:
-            await page.keyboard.press("Shift+Enter")
+    for method in ("paste", "type"):
+        if await _box_text(box):
+            await _clear_box(page, box)
+        if method == "paste":
+            if not await page.evaluate(_PASTE_JS, text):
+                continue
+        else:
+            for i, line in enumerate(lines):
+                if line:
+                    await page.keyboard.type(line, delay=15)
+                if i < len(lines) - 1:
+                    await page.keyboard.press("Shift+Enter")  # xuống dòng, không gửi
+        await asyncio.sleep(0.8)
+        if _matches(await _box_text(box), want):
+            return True
+    await _clear_box(page, box)
+    return False
 
 
 async def box_contains(box, text: str) -> bool:
@@ -160,7 +286,7 @@ async def find_comment_text(page: Page, text: str, scrolls: int = 6) -> dict:
         except Exception:
             pass
         if i < scrolls:
-            await page.mouse.wheel(0, 1500)
+            await _scroll_comments(page)
             await asyncio.sleep(1.5)
     return {"found": False, "permalink": None}
 

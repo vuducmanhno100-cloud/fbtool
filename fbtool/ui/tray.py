@@ -8,7 +8,8 @@ from .. import APP_TITLE, config
 def load_icon_image():
     from PIL import Image, ImageDraw
     try:
-        return Image.open(config.resource_path("assets/app.ico"))
+        with Image.open(config.resource_path("assets/app.ico")) as im:  # đọc xong đóng file, không giữ khóa
+            return im.copy()
     except Exception:
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)

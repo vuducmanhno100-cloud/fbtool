@@ -45,6 +45,9 @@ build/seed.db: fbtool/core/db.py
 	$(VPY) -c "from fbtool.core import db; db.build_seed('build/seed.db')"
 
 $(DIST)/$(APP).exe: $(SOURCES) build/seed.db assets/app.ico
+	@# app chạy từ dist/ khóa file bên trong → PyInstaller không xóa được thư mục cũ
+	@if [ "$(OS)" = "Windows_NT" ] && powershell -NoProfile -Command "if (Get-Process $(APP) -ErrorAction SilentlyContinue | ? { \$$_.Path -like '*\dist\$(APP)\*' }) { exit 0 } else { exit 1 }"; then \
+		echo "[LỖI] $(APP).exe trong dist/ đang chạy — thoát app (chuột phải icon khay → Thoát) rồi chạy lại make"; exit 1; fi
 	$(VPY) -m PyInstaller --noconfirm --clean fbtool.spec
 	@touch "$@"
 

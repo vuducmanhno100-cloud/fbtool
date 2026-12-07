@@ -1,4 +1,5 @@
 """Health check từng account. Gọi khi đang giữ page_lock của acc đó."""
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -12,6 +13,18 @@ STEP_URLS = {
     "support": "https://www.facebook.com/support",
     "groups_feed": "https://www.facebook.com/groups/feed/",
 }
+
+
+async def _profile_name(page) -> str | None:
+    """Tên tài khoản từ tiêu đề trang cá nhân: "(3) Vũ Đức Mạnh | Facebook" → "Vũ Đức Mạnh"."""
+    try:
+        title = await page.title()
+    except Exception:
+        return None
+    name = re.sub(r"^\(\d+\+?\)\s*", "", title).split(" | ")[0].strip()
+    if not name or name.lower() in ("facebook", "log in", "login", "đăng nhập", "log into facebook"):
+        return None
+    return name[:80]
 
 
 async def _check_steps(mgr, acc, steps):
@@ -32,6 +45,10 @@ async def _check_steps(mgr, acc, steps):
             hit = fb.find_pattern(text, config.get("RESTRICTION_PATTERNS"))
             if hit:
                 return "restricted", step, hit, await fb.screenshot(page, f"{acc}_health_restricted")
+            if step == "me":
+                name = await _profile_name(page)
+                if name:
+                    db.update_acc(acc, fb_name=name)
         return "healthy", None, None, None
     finally:
         try:
