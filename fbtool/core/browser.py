@@ -1,15 +1,15 @@
 """Mỗi account = 1 AsyncCamoufox persistent context, profile cố định
 %APPDATA%\\FBCommentTool\\profiles\\<account_id>.
-Binary Camoufox không đóng gói vào EXE mà nằm trong cache của camoufox
-(%LOCALAPPDATA%\\camoufox) để cập nhật được độc lập và EXE khởi động nhanh."""
+Binary Camoufox không đóng gói vào bản cài mà nằm trong cache của camoufox
+(%LOCALAPPDATA%\\camoufox) để cập nhật độc lập, bản cài nhỏ gọn."""
 import asyncio
 import os
 
 from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import BrowserContext, Page
 
-import config
-import event_logger as ev
+from .. import config
+from . import events as ev
 
 
 class ProfileMissing(Exception):

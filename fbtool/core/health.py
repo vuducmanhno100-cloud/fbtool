@@ -2,10 +2,10 @@
 import time
 from datetime import datetime, timedelta
 
-import config
-import database as db
-import event_logger as ev
-import fb_actions as fb
+from .. import config
+from . import db
+from . import events as ev
+from . import fb
 
 STEP_URLS = {
     "me": "https://www.facebook.com/me",

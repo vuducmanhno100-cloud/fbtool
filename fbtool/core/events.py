@@ -7,8 +7,8 @@ import sqlite3
 import sys
 from logging.handlers import RotatingFileHandler
 
-import config
-import database as db
+from .. import config
+from . import db
 
 log = logging.getLogger("fbtool")
 _FMT = logging.Formatter("%(asctime)s %(levelname)s %(message)s")

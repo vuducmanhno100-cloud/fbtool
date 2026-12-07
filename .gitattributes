@@ -1,4 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
-# File .bat bắt buộc CRLF (LF làm call :label / goto chạy sai)
-*.bat text eol=crlf
+# make / bash cần LF; Inno Setup đọc tốt CRLF
+Makefile text eol=lf
+*.sh text eol=lf
+*.iss text eol=crlf
+*.ico binary

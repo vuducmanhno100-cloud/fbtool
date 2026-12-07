@@ -2,10 +2,10 @@
 import asyncio
 from datetime import datetime
 
-import config
-import database as db
-import event_logger as ev
-import fb_actions as fb
+from .. import config
+from . import db
+from . import events as ev
+from . import fb
 
 
 async def _look_for_comment(mgr, checker, post_url, text, tag):

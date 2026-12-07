@@ -7,7 +7,7 @@ import time
 
 from playwright.async_api import Page
 
-import config
+from .. import config
 
 COMMENT_BOX_SELECTORS = [
     'div[role="textbox"][contenteditable="true"][aria-label*="comment" i]',

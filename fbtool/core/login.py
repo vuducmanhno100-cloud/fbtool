@@ -2,11 +2,11 @@
 User đóng tab → health check (gồm kiểm tra trùng tài khoản FB). Tool không tự vượt checkpoint."""
 import asyncio
 
-import config
-import database as db
-import event_logger as ev
-import fb_actions as fb
-import health_checker
+from .. import config
+from . import db
+from . import events as ev
+from . import fb
+from . import health
 
 _active: set[str] = set()
 
@@ -44,7 +44,7 @@ async def run_fix(mgr, acc):
             if acc not in mgr.rt or mgr.shutting_down:  # acc bị xóa / tool đang tắt
                 return
             db.update_acc(acc, disabled=0, status="unknown", consecutive_flags=0, last_error=None)
-            await health_checker.run(mgr, acc, "on_demand", list(config.HEALTH_STEPS))
+            await health.run(mgr, acc, "on_demand", list(config.HEALTH_STEPS))
     except Exception as e:
         ev.error("account", f"Fix lỗi: {e}", account=acc)
     finally:

@@ -1,73 +1,86 @@
-# FB Comment Tool v2
+# FB Comment Tool v3
 
-Dán comment viết sẵn lên Facebook qua nhiều tài khoản, mỗi tài khoản một profile Camoufox cố định.
-Dashboard: http://127.0.0.1:8765
+Ứng dụng Windows dán comment viết sẵn lên Facebook qua nhiều tài khoản, mỗi tài khoản một profile Camoufox cố định.
+Giao diện cửa sổ Windows thuần (Tkinter/ttk), chạy nền ở khay hệ thống, cài bằng bộ cài.
 
-## Chạy dev
+## Cài đặt (người dùng)
 
-```bat
-run_dev.bat
+Chạy `FBCommentTool-Setup.exe`. Bộ cài hỏi:
+- **Cài cho mọi người dùng** — vào `Program Files`, cần quyền Administrator.
+- **Chỉ cài cho tôi** — vào `%LOCALAPPDATA%\Programs`, không cần quyền Administrator.
+
+Tùy chọn: biểu tượng Desktop, khởi động cùng Windows (chạy ẩn ở khay). Lần đầu mở app cần mạng để tải Camoufox.
+Bấm X chỉ thu app xuống khay hệ thống (job vẫn chạy); thoát hẳn bằng chuột phải icon khay → Thoát.
+Gỡ cài đặt trong Settings → Apps; bộ gỡ hỏi có xóa luôn dữ liệu (`%APPDATA%\FBCommentTool`) không.
+
+Lần đầu mọi acc ở trạng thái "Chưa đăng nhập" → chọn acc → **Fix (đăng nhập)** → đăng nhập Facebook trong cửa sổ
+trình duyệt vừa mở rồi **đóng tab đó** → tool tự health check (gồm kiểm tra trùng tài khoản FB).
+Điền `profile_url` trong **Cấu hình** của từng acc để dùng check chéo.
+
+## Build (Git Bash)
+
+Cần: Python ≥ 3.11, GNU make (`winget install ezwinports.make`), Git Bash. Inno Setup 6 tự cài qua winget nếu thiếu.
+
+```bash
+make            # = make installer → dist/installer/FBCommentTool-Setup.exe + .sha256
+make dev        # chạy bản dev, tự nâng thư viện + Camoufox lên bản mới nhất
+make exe        # chỉ build thư mục app dist/FBCommentTool/
+make selftest   # kiểm tra bản build mở được Camoufox (log: %APPDATA%\FBCommentTool\logs\selftest.txt)
+make clean      # xóa build/ dist/   ·   make distclean: xóa cả .venv/
 ```
-Mỗi lần chạy, `tools\check_env.bat latest` kiểm tra Python (≥ 3.11, thiếu thì cài qua winget), `.venv`, pip,
-các gói trong `requirements.txt` (nâng lên bản mới nhất cho phép) và bản Camoufox tương ứng.
 
-Lần đầu mọi acc ở trạng thái `no_profile` → bấm **[Fix]** → cửa sổ trình duyệt của profile mở ra,
-đăng nhập Facebook bằng tay rồi **đóng tab đó** → tool chạy health check (gồm kiểm tra trùng tài khoản FB).
-Điền `profile_url` của từng acc trong nút ⚙ để dùng check chéo.
+`make` tự kiểm tra môi trường bằng `tools/check_env.py`: Python, `.venv`, pip, các gói trong `requirements.txt`
+(chỉ cài / nâng gói thiếu hoặc thấp hơn yêu cầu) và bản Camoufox tương ứng.
 
-## Build EXE
-
-```bat
-build.bat
-```
-Tự xin quyền Administrator, kiểm tra môi trường (chỉ cài / update gói thiếu hoặc thấp hơn yêu cầu),
-tạo `build\seed.db`, build `dist\FBCommentTool.exe` + `dist\FBCommentTool.exe.sha256`, rồi chạy selftest.
-
-- EXE **không** chứa binary Camoufox: lần đầu mở app sẽ tự tải về `%LOCALAPPDATA%\camoufox` (cần mạng),
-  các lần sau chỉ kiểm tra. Nhờ vậy EXE nhỏ, khởi động nhanh và cập nhật Camoufox không cần build lại.
-- EXE có nhúng `seed.db` (DB đã tạo sẵn schema), lần đầu chạy được chép ra `%APPDATA%\FBCommentTool\`.
-  DB làm việc luôn nằm ở APPDATA vì file bên trong EXE `--onefile` chỉ là bản tạm, bị xóa khi thoát.
+- App build dạng thư mục (PyInstaller onedir): mở nhanh, không giải nén ra thư mục tạm mỗi lần chạy.
+- Không đóng gói binary Camoufox: app tự tải / cập nhật vào `%LOCALAPPDATA%\camoufox` khi mở → bộ cài nhỏ hơn.
+- Bản build kèm `seed.db` (DB đã tạo sẵn schema), lần đầu chạy được chép ra `%APPDATA%\FBCommentTool\`.
 
 ## Tự cập nhật
 
-Khi mở app (và mỗi `UPDATE_CHECK_HOURS` giờ), EXE kiểm tra GitHub Release mới nhất của `UPDATE_REPO`.
-Có bản mới hơn `APP_VERSION` → tải `FBCommentTool.exe`, so SHA-256 với `FBCommentTool.exe.sha256`, tự thoát,
-thay file và mở lại. Đang có job chạy thì đợi tới khi rảnh (hoặc bấm **Cập nhật ngay** trên dashboard).
+Khi mở app (và mỗi `UPDATE_CHECK_HOURS` giờ), app kiểm tra GitHub Release mới nhất của `UPDATE_REPO`.
+Có bản mới hơn → tải `FBCommentTool-Setup.exe`, so SHA-256 với file `.sha256`, tự thoát, chạy bộ cài im lặng
+đúng chế độ đã cài (cho mọi user thì Windows hỏi quyền Administrator) rồi mở lại app.
+Đang có job chạy thì đợi tới khi rảnh, hoặc bấm **Cập nhật lên …** trên thanh công cụ.
 
 Phát hành bản mới:
-1. Tăng `APP_VERSION` trong `version.py`, chạy `build.bat`.
-2. Tạo GitHub Release tag `vX.Y.Z` (khớp `APP_VERSION`), đính kèm `dist\FBCommentTool.exe` và `dist\FBCommentTool.exe.sha256`.
+1. Tăng `__version__` trong `fbtool/__init__.py`, commit.
+2. `make release` (cần `gh` CLI đã đăng nhập) — build, tạo Release `vX.Y.Z` kèm bộ cài và file `.sha256`.
 
-Repo phải public (hoặc đổi `UPDATE_REPO` trong config.json). Tắt auto update: `"AUTO_UPDATE": false`.
-Nếu EXE đặt trong thư mục cần quyền admin (vd `Program Files`), việc thay file có thể thất bại → xem `logs\update.log`.
-
-## Dữ liệu
-
-Tất cả ở `%APPDATA%\FBCommentTool\` (DB, profiles, screenshots, logs, config.json).
-`config.json` chỉ lưu phần khác mặc định. Screenshot cũ hơn `SCREENSHOT_KEEP_DAYS`, event cũ hơn `EVENT_KEEP_DAYS` tự dọn.
-Nút "Export data" zip ra Desktop (DB được sao lưu nhất quán bằng SQLite backup).
+Repo phải public (hoặc đổi `UPDATE_REPO` trong config.json). Tắt tự cập nhật: `"AUTO_UPDATE": false`.
 
 ## Cấu trúc
 
-| File | Nội dung |
-|---|---|
-| `main.py` | FastAPI + API + chống CSRF + single-instance (khóa file) + tray + graceful shutdown + selftest |
-| `updater.py` | tự cập nhật EXE từ GitHub Releases (kiểm SHA-256) |
-| `version.py` | `APP_VERSION` |
-| `config.py` | mặc định + override `config.json`, cấu hình per-account |
-| `database.py` | SQLite, seed DB, migration (`user_version`), recovery, dọn dữ liệu cũ |
-| `browser_manager.py` | 1 persistent context / acc, đảm bảo / tải binary Camoufox |
-| `worker.py` | comment_queue + bg_queue + page_lock / acc, comment job, retry, uncertain, scheduler |
-| `health_checker.py` | health check, 2 lần liên tiếp mới chốt restricted, chống trùng tài khoản FB |
-| `visibility_checker.py` | ghosting check + check chéo |
-| `login_window.py` | nút [Fix] |
-| `fb_actions.py` | selector + thao tác trang FB — **FB đổi giao diện thì sửa ở đây** |
-| `static/index.html` | dashboard |
-| `tools/check_env.bat` | kiểm tra / cài / update môi trường, dùng chung cho build.bat và run_dev.bat |
+```
+main.py                   điểm vào (dev + PyInstaller)
+fbtool/
+  __init__.py             __version__
+  app.py                  khởi động: tham số dòng lệnh, 1 bản duy nhất, core + cửa sổ
+  config.py               đường dẫn, mặc định + config.json, cấu hình từng acc
+  winutil.py              Windows: mutex 1 bản, DPI, mở thư mục / link, chế độ cài
+  selftest.py             --selftest
+  core/                   chạy trên 1 event loop asyncio ở luồng nền
+    runtime.py            vòng đời core: khởi động, cập nhật, tải Camoufox, tắt êm
+    service.py            thao tác nghiệp vụ UI gọi (tạo job, fix, export...)
+    manager.py            queue + worker + scheduler từng acc, comment job, retry, uncertain
+    browser.py            1 persistent context Camoufox / acc, đảm bảo binary
+    health.py             health check, 2 lần liên tiếp mới chốt hạn chế, chống trùng tài khoản FB
+    visibility.py         phát hiện ghosting + check chéo
+    login.py              nút Fix
+    fb.py                 selector + thao tác trang FB — FB đổi giao diện thì sửa ở đây
+    db.py                 SQLite, seed, migration (user_version), recovery, dọn dữ liệu cũ
+    events.py             nhật ký (DB + file log)
+    updater.py            tự cập nhật qua bộ cài
+  ui/                     Tkinter/ttk, luồng chính; chỉ đọc DB + gửi tác vụ sang core
+    main_window.py        cửa sổ chính, vòng làm mới, thoát
+    accounts.py jobs.py compose.py log.py   các khu vực
+    dialogs.py            cấu hình, thêm acc, lịch sử, chi tiết job, xem ảnh
+    tray.py common.py     khay hệ thống, theme + tiện ích
+installer/fbtool.iss      bộ cài Inno Setup
+fbtool.spec               PyInstaller
+tools/                    check_env.py, make_icon.py, iscc.sh
+assets/app.ico
+```
 
 Các chuỗi nhận diện hạn chế (`RESTRICTION_PATTERNS`...) chỉnh được trong `config.json` không cần build lại.
-
-## HOST
-
-`HOST = 127.0.0.1` — chỉ máy này mở được dashboard. API không có đăng nhập; đổi sang `0.0.0.0` để dùng trong LAN
-thì ai cùng mạng cũng gửi được job.
+`config.json` chỉ lưu phần khác mặc định. Screenshot cũ hơn `SCREENSHOT_KEEP_DAYS`, event cũ hơn `EVENT_KEEP_DAYS` tự dọn.

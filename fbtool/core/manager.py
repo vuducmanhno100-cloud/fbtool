@@ -7,13 +7,13 @@ from datetime import datetime, timedelta
 
 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
-import config
-import database as db
-import event_logger as ev
-import fb_actions as fb
-import health_checker
-import visibility_checker
-from browser_manager import BrowserManager, ProfileLocked, ProfileMissing
+from .. import config
+from . import db
+from . import events as ev
+from . import fb
+from . import health
+from . import visibility
+from .browser import BrowserManager, ProfileLocked, ProfileMissing
 
 
 class TaskCancelled(Exception):
@@ -381,12 +381,12 @@ class Manager:
                     if self.shutting_down or acc not in self.rt:
                         break
                     if task["type"] == "health":
-                        await health_checker.run(self, acc, task["trigger"], task["steps"],
+                        await health.run(self, acc, task["trigger"], task["steps"],
                                                  reschedule=task.get("reschedule", True))
                     elif task["type"] == "visibility":
-                        await visibility_checker.run_visibility(self, acc, task)
+                        await visibility.run_visibility(self, acc, task)
                     elif task["type"] == "cross":
-                        await visibility_checker.run_cross_check(self, acc, task["target"])
+                        await visibility.run_cross_check(self, acc, task["target"])
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -402,7 +402,7 @@ class Manager:
         last = db.parse(st["last_checked"])
         max_age = timedelta(minutes=config.health_config(acc)["check_before_job_if_older_than_minutes"])
         if st["status"] in ("unknown", "checking") or not last or datetime.now() - last > max_age:
-            await health_checker.run(self, acc, "pre_job", ["me"])
+            await health.run(self, acc, "pre_job", ["me"])
 
     async def _job_step(self, ctx: JobCtx, step_name: str):
         db.update_job(ctx.job_id, step=step_name)
@@ -548,7 +548,7 @@ class Manager:
                 if config.get("CROSS_CHECK_ENABLED"):
                     nxt = db.parse(db.meta_get("next_cross_check_at"))
                     if not nxt or now >= nxt:
-                        visibility_checker.schedule_cross_checks(self)
+                        visibility.schedule_cross_checks(self)
                         db.meta_set("next_cross_check_at", db.ts(
                             now + timedelta(minutes=config.get("CROSS_CHECK_INTERVAL_MINUTES"))))
                 last_maint = db.parse(db.meta_get("last_maintenance"))

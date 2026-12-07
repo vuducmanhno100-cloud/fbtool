@@ -1,4 +1,4 @@
-"""Cấu hình chung + per-account.
+"""Đường dẫn, cấu hình chung + per-account.
 Mặc định ở đây; %APPDATA%\\FBCommentTool\\config.json chỉ lưu phần khác mặc định,
 nên bản mới đổi mặc định (pattern, timeout...) vẫn có hiệu lực với config cũ."""
 import copy
@@ -8,9 +8,9 @@ import re
 import sys
 import threading
 
-APP_NAME = "FBCommentTool"
+from . import APP_NAME
 
-# Dữ liệu luôn ở APPDATA: EXE --onefile giải nén ra thư mục tạm và bị xóa khi thoát.
+# Dữ liệu theo từng user Windows, tách khỏi thư mục cài (Program Files không ghi được, gỡ app không mất dữ liệu).
 if os.environ.get("APPDATA"):
     DATA_DIR = os.path.join(os.environ["APPDATA"], APP_NAME)
 else:
@@ -22,9 +22,10 @@ SCREENSHOTS_DIR = os.path.join(DATA_DIR, "screenshots")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 UPDATE_DIR = os.path.join(DATA_DIR, "update")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
-LOCK_PATH = os.path.join(DATA_DIR, "app.lock")
 
 FROZEN = getattr(sys, "frozen", False)
+# Gốc chứa file đóng gói kèm (assets/, seed.db): _MEIPASS khi chạy EXE, thư mục repo khi dev
+RESOURCE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Trạng thái chặn job; không cho chỉnh trong config vì là logic của tool.
 NEED_FIX_STATUSES = ("checkpoint", "logged_out", "no_profile", "duplicate")
@@ -34,9 +35,7 @@ ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 
 
 def resource_path(rel: str) -> str:
-    """File đóng gói kèm (static/, seed.db) — chạy được cả dev lẫn EXE."""
-    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, rel)
+    return os.path.join(RESOURCE_DIR, rel)
 
 
 def ensure_dirs():
@@ -45,9 +44,7 @@ def ensure_dirs():
 
 
 DEFAULTS = {
-    "HOST": "127.0.0.1",
-    "PORT": 8765,
-    "OPEN_DASHBOARD_ON_START": True,
+    "CLOSE_TO_TRAY": True,  # bấm X: thu xuống khay hệ thống, tool vẫn chạy job
 
     "MIN_DELAY_BETWEEN_JOBS": 60,
     "STEP_DELAY_SECONDS": 5,

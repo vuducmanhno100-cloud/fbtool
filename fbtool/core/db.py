@@ -1,13 +1,12 @@
 """SQLite là nguồn sự thật; queue trong RAM chỉ chứa job_id.
-DB mẫu (seed.db, đã tạo sẵn schema) được nhúng trong EXE và chép ra APPDATA lần đầu chạy.
-DB làm việc phải nằm ngoài EXE vì file trong EXE --onefile là bản tạm, mất khi thoát."""
+seed.db (schema tạo sẵn) đi kèm bản cài, được chép ra APPDATA ở lần chạy đầu."""
 import os
 import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta
 
-import config
+from .. import config
 
 SCHEMA_VERSION = 1
 
