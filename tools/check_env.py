@@ -52,6 +52,10 @@ def venv_ok() -> bool:
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # chạy riêng lẻ trên console cp1252 vẫn in được tiếng Việt
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")  # các lệnh python con (pip, venv) cũng in UTF-8
     mode = (sys.argv[1] if len(sys.argv) > 1 else "min").lower()
     if mode not in ("min", "latest"):
         sys.exit("dùng: check_env.py [min|latest]")

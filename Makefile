@@ -8,6 +8,9 @@
 SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := installer
+# Python in tiếng Việt qua pipe của make (mặc định Windows dùng cp1252 → UnicodeEncodeError)
+export PYTHONUTF8 := 1
+export PYTHONIOENCODING := utf-8
 
 APP     := FBCommentTool
 PY      ?= python
