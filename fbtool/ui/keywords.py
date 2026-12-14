@@ -57,7 +57,12 @@ class KeywordsView(ttk.Frame):
 
     def _selected(self):
         sel = self.tree.selection()
-        return int(sel[0]) if sel else None
+        if not sel:
+            return None
+        try:
+            return int(sel[0])
+        except ValueError:
+            return None   # dòng "new_N" chưa lưu
 
     # ------------------------------------------------------------ inline edit
     def _on_double_click(self, event):
@@ -73,7 +78,13 @@ class KeywordsView(ttk.Frame):
     def _start_edit(self, iid, col_name):
         if col_name not in ("keyword", "comment", "priority"):
             return
-        x, y, w, h = self.tree.bbox(iid, col_name)
+        # đảm bảo item hiển thị để bbox() không trả rỗng
+        self.tree.see(iid)
+        self.tree.update_idletasks()
+        bbox = self.tree.bbox(iid, col_name)
+        if not bbox:
+            return
+        x, y, w, h = bbox
         if not w:
             return
         value = self.tree.set(iid, col_name)
@@ -94,7 +105,38 @@ class KeywordsView(ttk.Frame):
         new = self._entry.get().strip()
         iid, col = self._edit_iid, self._edit_col
         self._cancel_edit()
-        kid = int(iid)
+
+        # ── NEW ROW ──
+        if iid.startswith("new_"):
+            vals = self.tree.item(iid, "values")
+            keyword = (vals[0] or "").strip()
+            comment = (vals[1] or "").strip()
+            pri = vals[2]
+            if col == "keyword":
+                keyword = new
+            elif col == "comment":
+                comment = new
+            elif col == "priority":
+                pri = new
+            if not keyword or not comment:
+                # chưa đủ field → lưu lại giá trị vào tree, chờ user edit cột còn lại
+                self.tree.item(iid, values=(keyword, comment, pri, "✓"))
+                return
+            try:
+                pri_int = int(pri)
+            except (ValueError, TypeError):
+                pri_int = 0
+            self.app.runner.run(
+                self.svc.save_keyword(None, keyword, comment, pri_int, True),
+                lambda _r: self.refresh(),
+            )
+            return
+
+        # ── EDIT EXISTING ──
+        try:
+            kid = int(iid)
+        except ValueError:
+            return
         row = next((k for k in self.rows if k["id"] == kid), None)
         if not row:
             return
@@ -103,15 +145,17 @@ class KeywordsView(ttk.Frame):
                 val = int(new)
                 self.app.runner.run(
                     self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
-                                          priority=val, enabled=bool(row["enabled"])),
+                                          val, bool(row["enabled"])),
                     lambda _r: self.refresh(),
                 )
             elif col in ("keyword", "comment"):
-                vals = {col: new}
                 self.app.runner.run(
-                    self.svc.save_keyword(kid, vals.get("keyword", row["keyword"]),
-                                          vals.get("comment", row["comment_text"]),
-                                          priority=row["priority"], enabled=bool(row["enabled"])),
+                    self.svc.save_keyword(
+                        kid,
+                        new if col == "keyword" else row["keyword"],
+                        new if col == "comment" else row["comment_text"],
+                        row["priority"], bool(row["enabled"]),
+                    ),
                     lambda _r: self.refresh(),
                 )
         except ValueError:
@@ -129,9 +173,10 @@ class KeywordsView(ttk.Frame):
         self._start_new_row()
 
     def _start_new_row(self):
-        # dòng trống cuối bảng
         iid = f"new_{len(self.tree.get_children())}"
         self.tree.insert("", "end", iid=iid, values=("", "", 0, "✓"))
+        self.tree.see(iid)
+        self.tree.update_idletasks()
         self._start_edit(iid, "keyword")
 
     def _edit_selected(self):
@@ -148,7 +193,7 @@ class KeywordsView(ttk.Frame):
             return
         self.app.runner.run(
             self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
-                                  priority=row["priority"], enabled=not row["enabled"]),
+                                  row["priority"], not row["enabled"]),
             lambda _r: self.refresh(),
         )
 

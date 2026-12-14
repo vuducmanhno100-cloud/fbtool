@@ -436,7 +436,8 @@ async def extract_posts_from_feed(page: Page, max_posts: int = 20,
                 }""")
                 if not href:
                     continue
-                m = re.search(r'/(?:posts|permalink)/(\d+)', href)
+                # Hỗ trợ cả pfbid (URL FB mới) — không chỉ số thuần
+                m = re.search(r'/(?:posts|permalink)/([0-9a-zA-Z_-]+)', href)
                 if not m:
                     continue
                 post_id = m.group(1)

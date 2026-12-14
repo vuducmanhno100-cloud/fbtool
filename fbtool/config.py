@@ -72,7 +72,15 @@ DEFAULTS = {
 
     "CROSS_CHECK_ENABLED": True,
     "CROSS_CHECK_INTERVAL_MINUTES": 1440,
-
+# ── AUTO COMMENT ──────────────────────────────────────────────
+    "AUTO_COMMENT_INTERVAL_SECONDS": 600,
+    "AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY": 50,
+    "AUTO_COMMENT_MAX_PER_GROUP_PER_DAY": 5,
+    "GROUP_SCAN_INTERVAL_MINUTES": 30,
+    "GROUP_SCAN_MAX_SCROLLS": 5,
+    "GROUP_SCAN_MAX_POSTS_PER_SCAN": 20,
+    "GROUP_SCAN_STEP_PAUSE_SECONDS": 1.5,
+    "SEEN_POSTS_RETENTION_DAYS": 60,
     "DATA_RETENTION_HOURS": 24,      # xóa job đã xong, nhật ký, lịch sử kiểm tra, ảnh quá N giờ (dọn mỗi giờ)
 
     "AUTO_UPDATE": True,
@@ -85,28 +93,6 @@ DEFAULTS = {
         "check_before_job_if_older_than_minutes": 1440,
         "steps": ["me"],
     },
-        # ── AUTO COMMENT (mới) ─────────────────────────────────────
-    # Cách nhau cố định giữa các comment của cùng acc (cả manual lẫn auto).
-    # Scan ra N bài khớp → lịch: now+10p, +20p, +30p…
-    "AUTO_COMMENT_INTERVAL_SECONDS": 600,          # 10 phút
-
-    # Rate limit AUTO: 50 comment/acc/ngày (tất cả nguồn auto).
-    # Manual (user bấm Gửi) bypass — không tính vào limit này.
-    "AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY": 50,
-
-    # Rate limit GROUP (tuỳ chọn — nếu > 0 thì áp dụng thêm cho mỗi group_url)
-    "AUTO_COMMENT_MAX_PER_GROUP_PER_DAY": 5,
-
-    # Scan group
-    "GROUP_SCAN_INTERVAL_MINUTES": 30,      # vào group mỗi 30 phút
-    "GROUP_SCAN_MAX_SCROLLS": 5,            # scroll mỗi scan
-    "GROUP_SCAN_MAX_POSTS_PER_SCAN": 20,    # extract tối đa
-    "GROUP_SCAN_STEP_PAUSE_SECONDS": 1.5,   # pause giữa scroll (min)
-
-    # Cleanup
-    "SEEN_POSTS_RETENTION_DAYS": 60,
-    # ────────────────────────────────────────────────────────────
-
     "RESTRICTION_PATTERNS": [
         "you're temporarily restricted", "you are temporarily restricted",
         "temporarily blocked", "your account has been restricted",

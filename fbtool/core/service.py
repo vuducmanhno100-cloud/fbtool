@@ -80,6 +80,7 @@ class Service:
                 display_name=config.account_raw(acc).get("display_name", ""),
                 health_config=config.health_config(acc),
                 profile_url=config.account_raw(acc).get("profile_url", ""),
+                
                 browser_running=self.browser.is_running(acc),
                 login_window_open=login.is_open(acc),
                 blocked=bool(st["disabled"]) or st["status"] in config.BLOCK_STATUSES,
@@ -256,21 +257,27 @@ class Service:
         # ══════════════════════════════════════════════════════════════
     # AUTO COMMENT — keywords / watchers / stats
     # ══════════════════════════════════════════════════════════════
+
     @staticmethod
     def keywords() -> list[dict]:
         return db.list_keywords()
 
     async def save_keyword(self, kid, keyword, comment_text, priority=0, enabled=True):
-        keyword, comment_text = (keyword or "").strip(), (comment_text or "").strip()
+        keyword = (keyword or "").strip()
+        comment_text = (comment_text or "").strip()
         if not keyword or not comment_text:
             raise ServiceError("Từ khóa và comment không được trống", code="invalid")
+        try:
+            priority = int(priority)
+        except (ValueError, TypeError):
+            raise ServiceError("Ưu tiên phải là số nguyên", code="invalid")
         if kid:
             if not db.get_keyword(kid):
                 raise ServiceError("Không có từ khóa này")
             db.update_keyword(kid, keyword=keyword, comment_text=comment_text,
-                              priority=int(priority), enabled=bool(enabled))
+                              priority=priority, enabled=bool(enabled))
         else:
-            kid = db.create_keyword(keyword, comment_text, int(priority), bool(enabled))
+            kid = db.create_keyword(keyword, comment_text, priority, bool(enabled))
         ev.info("auto", f"lưu keyword '{keyword[:40]}'")
         return kid
 
@@ -283,11 +290,17 @@ class Service:
 
     async def save_watcher(self, wid, group_url, account, interval_minutes=30,
                            max_scrolls=5, enabled=True):
-        self._require_acc(account)
+        if account not in self.runtime:
+            raise ServiceError(f"Không có account {account}")
         url = (group_url or "").strip()
         if "facebook.com/groups/" not in url:
             raise ServiceError("Link phải là group facebook (facebook.com/groups/...)",
                                code="invalid")
+        try:
+            interval_minutes = int(interval_minutes)
+            max_scrolls = int(max_scrolls)
+        except (ValueError, TypeError):
+            raise ServiceError("Chu kỳ và scroll phải là số", code="invalid")
         if interval_minutes < 5:
             raise ServiceError("Chu kỳ tối thiểu 5 phút", code="invalid")
         if not 1 <= max_scrolls <= 20:
@@ -296,11 +309,11 @@ class Service:
             if not db.get_watcher(wid):
                 raise ServiceError("Không có nhóm này")
             db.update_watcher(wid, group_url=url, account=account,
-                              interval_minutes=int(interval_minutes),
-                              max_scrolls=int(max_scrolls), enabled=bool(enabled))
+                              interval_minutes=interval_minutes,
+                              max_scrolls=max_scrolls, enabled=bool(enabled))
         else:
             try:
-                wid = db.create_watcher(url, account, int(interval_minutes), int(max_scrolls))
+                wid = db.create_watcher(url, account, interval_minutes, max_scrolls)
             except Exception as e:
                 if "UNIQUE" in str(e):
                     raise ServiceError("Cặp (nhóm, acc) này đã tồn tại")
@@ -315,28 +328,13 @@ class Service:
 
     def auto_stats(self) -> list[dict]:
         limit = config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY")
-        limit_grp = config.get("AUTO_COMMENT_MAX_PER_GROUP_PER_DAY") or 0
-        out = []
-        for acc in config.accounts():
-            out.append({
-                "account": acc,
-                "label": self.label(acc),
-                "today": db.count_comments_today_account(acc),
-                "limit": limit,
-            })
-        return out
+        return [{
+            "account": acc,
+            "label": self.label(acc),
+            "today": db.count_comments_today_account(acc),
+            "limit": limit,
+        } for acc in config.accounts()]
 
     @staticmethod
-    def seen_posts(limit=100, group_url=None):
+    def seen_posts(limit=100, group_url=None) -> list[dict]:
         return db.list_seen_posts(limit, group_url)
-
-    # ------------------------------------------------------------ hệ thống (core loop)
-    async def update_now(self):
-        self._check_running()
-        if not config.FROZEN:
-            raise ServiceError("Bản dev: cập nhật bằng git pull rồi chạy lại make dev")
-        info = self.mgr.update_info or await updater.check(self.mgr)
-        if not info:
-            raise ServiceError("Đang dùng bản mới nhất")
-        if not await updater.apply(self.mgr, self.rt.request_exit, info):
-            raise ServiceError("Cập nhật không thực hiện được — xem nhật ký")
