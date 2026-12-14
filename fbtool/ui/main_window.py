@@ -82,19 +82,16 @@ class MainWindow:
         self.compose = ComposeView(paned, self)
         nb = ttk.Notebook(paned)
         self.jobs = JobsView(nb, self)
-        self.log = LogView(nb, self)
         self.keywords = KeywordsView(nb, self)
         self.watchers = WatchersView(nb, self)
+        self.log = LogView(nb, self)
         nb.add(self.jobs, text="Jobs")
         nb.add(self.keywords, text="Từ khóa")
         nb.add(self.watchers, text="Nhóm")
         nb.add(self.log, text="Nhật ký")
-        nb.add(self.jobs, text="Jobs")
-        nb.add(self.log, text="Nhật ký")
         paned.add(self.accounts, weight=2)
         paned.add(self.compose, weight=1)
         paned.add(nb, weight=3)
-
     # ------------------------------------------------------------ vòng lặp UI
     def call_in_ui(self, fn, *args):
         """Gọi được từ luồng bất kỳ (tray, core)."""

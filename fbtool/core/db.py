@@ -540,15 +540,16 @@ def due_watchers():
 # AUTO COMMENT — seen_posts
 # ══════════════════════════════════════════════════════════════
 def try_mark_seen(post_id, group_url, post_url, excerpt, account) -> bool:
+    """INSERT OR IGNORE — dùng cur.rowcount > 0 (không dùng lastrowid).
+    Dùng _c() để raise DBClosed nếu DB đóng (nhất quán với các function khác)."""
     with _lock:
-        cur = _conn.execute(
+        cur = _c().execute(
             """INSERT OR IGNORE INTO seen_posts
                (post_id,group_url,post_url,post_excerpt,account,status,first_seen_at)
                VALUES(?,?,?,?,?,'seen',?)""",
             (post_id, group_url, post_url, excerpt, account, now()),
         )
-        return cur.rowcount > 0    # ← dùng rowcount, không dùng lastrowid
-
+        return cur.rowcount > 0
 
 def update_seen_post(post_id, **fields):
     if not fields:

@@ -36,10 +36,6 @@ class KeywordsView(ttk.Frame):
         self.tree.bind("<Button-3>", self._popup)
 
         self.menu = tk.Menu(self, tearoff=False)
-        self.menu.add_command(label="Sửa", command=self._edit_selected)
-        self.menu.add_command(label="Bật / Tắt", command=self._toggle_selected)
-        self.menu.add_command(label="Xóa", command=self._delete_selected)
-
         self._entry = None
         self._edit_iid = None
         self._edit_col = None
@@ -62,7 +58,7 @@ class KeywordsView(ttk.Frame):
         try:
             return int(sel[0])
         except ValueError:
-            return None   # dòng "new_N" chưa lưu
+            return None  # row "new_N" chưa lưu → không phải id hợp lệ
 
     # ------------------------------------------------------------ inline edit
     def _on_double_click(self, event):
@@ -78,7 +74,7 @@ class KeywordsView(ttk.Frame):
     def _start_edit(self, iid, col_name):
         if col_name not in ("keyword", "comment", "priority"):
             return
-        # đảm bảo item hiển thị để bbox() không trả rỗng
+        # row có thể đang off-screen → bbox() rỗng → đưa vào view trước
         self.tree.see(iid)
         self.tree.update_idletasks()
         bbox = self.tree.bbox(iid, col_name)
@@ -99,14 +95,29 @@ class KeywordsView(ttk.Frame):
         self._entry.bind("<Escape>", lambda _e: self._cancel_edit())
         self._entry.bind("<FocusOut>", lambda _e: self._commit_edit())
 
+    def _destroy_entry(self):
+        """Chỉ dọn widget Entry — không đụng row trong tree."""
+        self._editing = False
+        self._edit_iid = self._edit_col = None
+        if self._entry:
+            self._entry.destroy()
+            self._entry = None
+
+    def _cancel_edit(self):
+        """Esc: dọn Entry; nếu là row mới (chưa lưu) thì xóa luôn row."""
+        iid = self._edit_iid
+        self._destroy_entry()
+        if iid and iid.startswith("new_") and self.tree.exists(iid):
+            self.tree.delete(iid)
+
     def _commit_edit(self):
         if not self._editing or not self._entry:
             return
         new = self._entry.get().strip()
         iid, col = self._edit_iid, self._edit_col
-        self._cancel_edit()
+        self._destroy_entry()
 
-        # ── NEW ROW ──
+        # ── NEW ROW (iid = "new_N") ──
         if iid.startswith("new_"):
             vals = self.tree.item(iid, "values")
             keyword = (vals[0] or "").strip()
@@ -119,7 +130,7 @@ class KeywordsView(ttk.Frame):
             elif col == "priority":
                 pri = new
             if not keyword or not comment:
-                # chưa đủ field → lưu lại giá trị vào tree, chờ user edit cột còn lại
+                # thiếu field → lưu lại giá trị vào tree, chờ user sửa cột còn lại
                 self.tree.item(iid, values=(keyword, comment, pri, "✓"))
                 return
             try:
@@ -136,7 +147,7 @@ class KeywordsView(ttk.Frame):
         try:
             kid = int(iid)
         except ValueError:
-            return
+            return  # không phải id hợp lệ, bỏ qua
         row = next((k for k in self.rows if k["id"] == kid), None)
         if not row:
             return
@@ -145,35 +156,30 @@ class KeywordsView(ttk.Frame):
                 val = int(new)
                 self.app.runner.run(
                     self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
-                                          val, bool(row["enabled"])),
+                                          priority=val, enabled=bool(row["enabled"])),
                     lambda _r: self.refresh(),
                 )
             elif col in ("keyword", "comment"):
                 self.app.runner.run(
-                    self.svc.save_keyword(
-                        kid,
-                        new if col == "keyword" else row["keyword"],
-                        new if col == "comment" else row["comment_text"],
-                        row["priority"], bool(row["enabled"]),
-                    ),
+                    self.svc.save_keyword(kid,
+                                          new if col == "keyword" else row["keyword"],
+                                          new if col == "comment" else row["comment_text"],
+                                          priority=row["priority"], enabled=bool(row["enabled"])),
                     lambda _r: self.refresh(),
                 )
         except ValueError:
             messagebox.showwarning("Ưu tiên", "Ưu tiên phải là số nguyên.", parent=self)
-
-    def _cancel_edit(self):
-        self._editing = False
-        self._edit_iid = self._edit_col = None
-        if self._entry:
-            self._entry.destroy()
-            self._entry = None
 
     # ------------------------------------------------------------ thao tác
     def add_row(self):
         self._start_new_row()
 
     def _start_new_row(self):
-        iid = f"new_{len(self.tree.get_children())}"
+        # tìm iid "new_N" chưa tồn tại (tránh trùng khi user mở nhiều row chưa lưu)
+        n = len(self.tree.get_children())
+        while self.tree.exists(f"new_{n}"):
+            n += 1
+        iid = f"new_{n}"
         self.tree.insert("", "end", iid=iid, values=("", "", 0, "✓"))
         self.tree.see(iid)
         self.tree.update_idletasks()
@@ -193,7 +199,7 @@ class KeywordsView(ttk.Frame):
             return
         self.app.runner.run(
             self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
-                                  row["priority"], not row["enabled"]),
+                                  priority=row["priority"], enabled=not row["enabled"]),
             lambda _r: self.refresh(),
         )
 
@@ -207,6 +213,15 @@ class KeywordsView(ttk.Frame):
 
     def _popup(self, e):
         iid = self.tree.identify_row(e.y)
-        if iid:
-            self.tree.selection_set(iid)
-            self.menu.tk_popup(e.x_root, e.y_root)
+        if not iid:
+            return
+        self.tree.selection_set(iid)
+        # rebuild menu theo context (new_ row không có Sửa/Bật/Xóa hợp lệ)
+        self.menu.delete(0, "end")
+        if iid.startswith("new_"):
+            self.menu.add_command(label="Hủy dòng này", command=lambda: self.tree.delete(iid))
+        else:
+            self.menu.add_command(label="Sửa", command=self._edit_selected)
+            self.menu.add_command(label="Bật / Tắt", command=self._toggle_selected)
+            self.menu.add_command(label="Xóa", command=self._delete_selected)
+        self.menu.tk_popup(e.x_root, e.y_root)
