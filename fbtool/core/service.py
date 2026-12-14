@@ -274,8 +274,7 @@ class Service:
         return db.list_keywords()
 
     async def save_keyword(self, kid, keyword, comment_text, priority=0, enabled=True):
-        keyword = (keyword or "").strip()
-        comment_text = (comment_text or "").strip()
+        keyword, comment_text = (keyword or "").strip(), (comment_text or "").strip()
         if not keyword or not comment_text:
             raise ServiceError("Từ khóa và comment không được trống", code="invalid")
         try:
@@ -301,8 +300,7 @@ class Service:
 
     async def save_watcher(self, wid, group_url, account, interval_minutes=30,
                            max_scrolls=5, enabled=True):
-        if account not in self.runtime:
-            raise ServiceError(f"Không có account {account}")
+        self._require_acc(account)
         url = (group_url or "").strip()
         if "facebook.com/groups/" not in url:
             raise ServiceError("Link phải là group facebook (facebook.com/groups/...)",
@@ -311,7 +309,7 @@ class Service:
             interval_minutes = int(interval_minutes)
             max_scrolls = int(max_scrolls)
         except (ValueError, TypeError):
-            raise ServiceError("Chu kỳ và scroll phải là số", code="invalid")
+            raise ServiceError("Chu kỳ và scroll phải là số nguyên", code="invalid")
         if interval_minutes < 5:
             raise ServiceError("Chu kỳ tối thiểu 5 phút", code="invalid")
         if not 1 <= max_scrolls <= 20:
