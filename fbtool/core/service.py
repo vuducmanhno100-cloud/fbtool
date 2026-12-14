@@ -80,7 +80,6 @@ class Service:
                 display_name=config.account_raw(acc).get("display_name", ""),
                 health_config=config.health_config(acc),
                 profile_url=config.account_raw(acc).get("profile_url", ""),
-                
                 browser_running=self.browser.is_running(acc),
                 login_window_open=login.is_open(acc),
                 blocked=bool(st["disabled"]) or st["status"] in config.BLOCK_STATUSES,
@@ -254,7 +253,19 @@ class Service:
         if not keep_profile:
             shutil.rmtree(self.browser.profile_dir(acc), ignore_errors=True)
         ev.warn("account", f"đã xóa {name} khỏi tool (giữ profile: {keep_profile})", account=acc)
-        # ══════════════════════════════════════════════════════════════
+
+    # ------------------------------------------------------------ hệ thống (core loop)
+    async def update_now(self):
+        self._check_running()
+        if not config.FROZEN:
+            raise ServiceError("Bản dev: cập nhật bằng git pull rồi chạy lại make dev")
+        info = self.mgr.update_info or await updater.check(self.mgr)
+        if not info:
+            raise ServiceError("Đang dùng bản mới nhất")
+        if not await updater.apply(self.mgr, self.rt.request_exit, info):
+            raise ServiceError("Cập nhật không thực hiện được — xem nhật ký")
+
+    # ══════════════════════════════════════════════════════════════
     # AUTO COMMENT — keywords / watchers / stats
     # ══════════════════════════════════════════════════════════════
 
