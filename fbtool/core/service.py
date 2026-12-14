@@ -99,6 +99,10 @@ class Service:
         return db.get_job(job_id)
 
     @staticmethod
+    def job_checks(job_id) -> list[dict]:
+        return db.comment_checks(job_id)
+
+    @staticmethod
     def events_since(last_id: int) -> list[dict]:
         return db.events_since(last_id) if last_id else db.recent_events(300)
 

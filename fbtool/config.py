@@ -50,7 +50,12 @@ DEFAULTS = {
     "STEP_DELAY_SECONDS": 5,
     "ELEMENT_TIMEOUT_SECONDS": 20,
     "PAGE_LOAD_TIMEOUT_SECONDS": 45,
-    "VERIFY_AFTER_MINUTES": 10,  # kiểm tra lại comment + chụp 1 ảnh sau N phút
+    # Kiểm tra comment ngẫu nhiên: sau VERIFY_AFTER_MINUTES phút comment vào danh sách để acc khác bốc kiểm tra;
+    # quá VERIFY_DEADLINE_MINUTES phút chưa ai bốc thì giao ngay. Bị ẩn khi HIDDEN_CONFIRMATIONS acc khác không thấy.
+    "VERIFY_AFTER_MINUTES": 10,
+    "VERIFY_DEADLINE_MINUTES": 120,
+    "CHECKS_PER_HOUR_PER_ACC": 6,
+    "HIDDEN_CONFIRMATIONS": 2,
     "AUTO_START_HEALTH_CHECK": True,
     "AUTO_CLOSE_BROWSER_ON_BLOCK": True,
     "BROWSER_IDLE_CLOSE_MINUTES": 3,  # đóng trình duyệt rảnh để tiết kiệm RAM; 0 = luôn mở
@@ -68,8 +73,7 @@ DEFAULTS = {
     "CROSS_CHECK_ENABLED": True,
     "CROSS_CHECK_INTERVAL_MINUTES": 1440,
 
-    "SCREENSHOT_KEEP_DAYS": 14,
-    "EVENT_KEEP_DAYS": 30,
+    "DATA_RETENTION_HOURS": 24,      # xóa job đã xong, nhật ký, lịch sử kiểm tra, ảnh quá N giờ (dọn mỗi giờ)
 
     "AUTO_UPDATE": True,
     "UPDATE_CHECK_HOURS": 6,

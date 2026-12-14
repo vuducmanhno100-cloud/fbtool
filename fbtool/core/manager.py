@@ -1,6 +1,7 @@
 """Queue + worker + scheduler cho từng account."""
 import asyncio
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -63,6 +64,7 @@ class Manager:
         self._timers: set[asyncio.TimerHandle] = set()
         self._scheduler_task: asyncio.Task | None = None
         self.update_info: dict | None = None
+        self._next_check: dict[str, float] = {}  # acc → lúc (monotonic) được bốc comment kiểm tra tiếp
 
     # ------------------------------------------------------------ tiện ích
     def spawn(self, coro) -> asyncio.Task:
@@ -216,7 +218,7 @@ class Manager:
         while not rt.bg_queue.empty():
             t = rt.bg_queue.get_nowait()
             if t["type"] == "visibility":
-                db.update_job(t["job_id"], visibility="pending")
+                db.update_job(t["job_id"], visibility=t.get("prev", "pending"))
         rt.pending_health = False
         if rt.current and not rt.current.submitted:
             rt.current.cancel_reason = "account_blocked"
@@ -288,25 +290,76 @@ class Manager:
             steps = list(config.HEALTH_STEPS) if trigger == "on_demand" else config.health_config(acc)["steps"]
         return self.push_bg(acc, {"type": "health", "trigger": trigger, "steps": steps, "reschedule": reschedule})
 
-    def visibility_candidates(self, poster) -> list[str]:
-        others = [a for a in self.rt if a != poster and self.acc_active(a)]
-        # ưu tiên acc healthy, rồi acc rảnh nhất
-        return sorted(others, key=lambda a: (db.get_acc(a)["status"] != "healthy", self.rt[a].bg_queue.qsize()))
+    # ------------------------------------------------------------ kiểm tra comment ngẫu nhiên
+    def _assign_check(self, job: dict, checker: str) -> bool:
+        db.update_job(job["id"], visibility="checking")
+        if self.push_bg(checker, {"type": "visibility", "job_id": job["id"], "prev": job["visibility"]}):
+            return True
+        db.update_job(job["id"], visibility=job["visibility"])  # hàng đợi đầy → vòng sau thử lại
+        return False
 
     def dispatch_verifications(self):
-        """Comment đã đăng đủ VERIFY_AFTER_MINUTES phút → giao 1 lần kiểm tra (kèm 1 ảnh chụp).
-        Ưu tiên acc khác (phát hiện bị ẩn); không còn ai thì chính acc đăng tự kiểm tra."""
-        for job in db.due_verifications():
-            jid, poster = job["id"], job["account"]
-            cands = self.visibility_candidates(poster) + ([poster] if self.acc_active(poster) else [])
-            if not cands:
-                db.update_job(jid, visibility="unverified")
-                ev.warn("visibility", "không có acc nào hoạt động để kiểm tra comment — tự kiểm tra tay",
-                        account=poster, job_id=jid)
+        """Mỗi vòng scheduler (30s):
+        1. Comment quá hạn (VERIFY_DEADLINE_MINUTES) được giao ngay cho 1 acc khác đang rảnh.
+        2. Mỗi acc đến lượt (nhịp ngẫu nhiên ~CHECKS_PER_HOUR_PER_ACC/giờ) bốc ngẫu nhiên 1 comment của acc KHÁC mà nó
+           chưa kiểm tra; comment chờ càng lâu càng dễ được bốc. Chủ comment không tự kiểm tra (luôn thấy comment
+           của mình kể cả khi bị ẩn với người khác).
+        3. Quá hạn mà không còn acc khác nào kiểm tra được → chủ comment tự kiểm tra (chỉ phát hiện bị xóa),
+           hoặc chốt kết quả."""
+        pool = db.verify_pool(config.get("DATA_RETENTION_HOURS"))
+        if not pool:
+            return
+        checked = db.checkers_of([j["id"] for j in pool])
+        active = [a for a in self.rt if self.acc_active(a)]
+        free = {a for a in active if not self.rt[a].bg_queue.qsize()}
+        now = datetime.now()
+        deadline = timedelta(minutes=config.get("VERIFY_DEADLINE_MINUTES"))
+
+        def waited(j):  # số phút đã chờ kể từ lúc đủ tuổi kiểm tra
+            return max(0.0, (now - db.parse(j["verify_at"])).total_seconds() / 60)
+
+        def eligible(j, acc):
+            return acc != j["account"] and acc not in checked.get(j["id"], set())
+
+        taken = set()
+        for j in sorted((j for j in pool if waited(j) >= deadline.total_seconds() / 60), key=waited, reverse=True):
+            checkers = [a for a in active if eligible(j, a)]
+            idle = [a for a in checkers if a in free]
+            if idle:
+                a = random.choice(idle)
+                if self._assign_check(j, a):
+                    taken.add(j["id"])
+                    free.discard(a)
+            elif not checkers:
+                self._settle_without_checkers(j, checked.get(j["id"], set()), active)
+                taken.add(j["id"])
+
+        per_hour = max(1, config.get("CHECKS_PER_HOUR_PER_ACC"))
+        tick = time.monotonic()
+        for a in random.sample(sorted(free), len(free)):
+            if tick < self._next_check.get(a, 0):
                 continue
-            db.update_job(jid, visibility="checking")
-            if not self.push_bg(cands[0], {"type": "visibility", "job_id": jid, "candidates": cands[1:]}):
-                db.update_job(jid, visibility="pending")  # hàng đợi đầy → vòng sau thử lại
+            cands = [j for j in pool if j["id"] not in taken and eligible(j, a)]
+            if not cands:
+                continue
+            j = random.choices(cands, weights=[waited(c) + 1 for c in cands])[0]
+            if self._assign_check(j, a):
+                taken.add(j["id"])
+                self._next_check[a] = tick + 3600 / per_hour * random.uniform(0.6, 1.4)
+
+    def _settle_without_checkers(self, job: dict, done_by: set[str], active: list[str]):
+        poster = job["account"]
+        if poster in active and poster not in done_by and poster in self.rt and not self.rt[poster].bg_queue.qsize():
+            self._assign_check(job, poster)  # tự kiểm tra: chỉ biết comment còn hay đã bị xóa
+            return
+        if job["visibility"] == "suspect":
+            db.update_job(job["id"], visibility="hidden")
+            ev.error("visibility", "comment bị ẩn (chỉ 1 acc xác nhận — không còn acc nào khác để kiểm tra)",
+                     account=poster, job_id=job["id"])
+        else:
+            db.update_job(job["id"], visibility="unverified")
+            ev.warn("visibility", "không còn acc nào kiểm tra được comment — tự kiểm tra tay",
+                    account=poster, job_id=job["id"])
 
     # ------------------------------------------------------------ workers
     async def _comment_worker(self, rt: AccountRuntime):
@@ -401,6 +454,7 @@ class Manager:
         ev.info("job", f"bắt đầu → {job['post_url']}", account=acc, job_id=job_id)
         page = None
         shot = None
+        sniffer = None
         try:
             page = await self.browser.new_page(acc)
             await fb.goto(page, job["post_url"])
@@ -440,6 +494,9 @@ class Manager:
             await self._job_step(ctx, "d. paste comment")
 
             # Từ đây trở đi KHÔNG tự gửi lại: đã bấm Enter thì kết quả chỉ là done/uncertain.
+            captured: dict = {}
+            sniffer = self._comment_id_sniffer(captured)
+            page.on("response", sniffer)
             db.update_job(job_id, submit_attempted_at=db.now(), step="e. submit")
             ctx.submitted = True
             await page.keyboard.press("Enter")
@@ -447,7 +504,7 @@ class Manager:
             await self._job_step(ctx, "e. đã submit")
             db.update_job(job_id, step="f. verify")
             # Xác nhận nhanh để báo trạng thái (không chụp ảnh); ảnh + kiểm tra chính thức sau VERIFY_AFTER_MINUTES.
-            later = f"kiểm tra lại + chụp ảnh sau {config.get('VERIFY_AFTER_MINUTES')} phút"
+            later = f"acc khác sẽ kiểm tra sau {config.get('VERIFY_AFTER_MINUTES')} phút"
             if await fb.box_contains(box, text):
                 self._finish(job_id, "uncertain", "submit_failed: chữ vẫn trong ô nhập sau Enter — tool KHÔNG tự "
                                                   f"bấm lại · {later}", None)
@@ -460,8 +517,15 @@ class Manager:
                 await fb.open_comments(page)  # reel: tải lại thì khung bình luận đóng, mở lại
                 await fb.switch_sort_all(page)
                 found = await fb.find_comment_text(page, text, scrolls=8)
-            if found["found"]:
-                db.update_job(job_id, comment_permalink=found.get("permalink"))
+            cid = captured.get("id") or fb.comment_id_from_url(found.get("permalink"))
+            if cid:
+                db.update_job(job_id, comment_id=cid, comment_permalink=fb.comment_permalink(page.url, cid))
+                ev.info("job", f"comment_id {cid} (lấy từ {captured.get('source') or 'link trên trang'})",
+                        account=acc, job_id=job_id)
+            elif found["found"]:
+                ev.warn("job", "không lấy được comment_id — lần kiểm tra sẽ tìm theo nội dung (kém chắc chắn hơn)",
+                        account=acc, job_id=job_id)
+            if found["found"] or cid:
                 self._finish(job_id, "done", None, None)
                 ev.info("job", f"đã đăng ✓ — {later}", account=acc, job_id=job_id)
             else:
@@ -491,11 +555,39 @@ class Manager:
                 self._finish(job_id, "failed", err[:500], shot)
         finally:
             rt.current = None
+            if sniffer is not None:  # tab có thể được dùng lại cho việc khác → gỡ bộ bắt phản hồi
+                try:
+                    page.remove_listener("response", sniffer)
+                except Exception:
+                    pass
             if page is not None:
                 try:
                     await page.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _comment_id_sniffer(captured: dict):
+        """Bắt ID comment vừa tạo từ phản hồi GraphQL (lệnh tạo comment) — chính xác hơn đọc giao diện.
+        Lưu 1 mẫu phản hồi vào logs/ để đối chiếu khi Facebook đổi định dạng."""
+        async def on_response(resp):
+            if captured.get("id") or "/api/graphql" not in resp.url:
+                return
+            try:
+                req = resp.request
+                name = req.headers.get("x-fb-friendly-name", "")
+                hint = (name + " " + (req.post_data or "")[:4000]).lower()
+                if "comment" not in hint or "create" not in hint:
+                    return
+                body = await resp.text()
+                cid = fb.extract_comment_id(body)
+                with open(os.path.join(config.LOG_DIR, "graphql_comment_sample.txt"), "w", encoding="utf-8") as f:
+                    f.write(f"{name}\n{resp.url}\nextracted={cid}\n\n{body[:20000]}")
+                if cid:
+                    captured.update(id=cid, source=f"GraphQL {name}".strip())
+            except Exception:
+                pass
+        return on_response
 
     def _finish(self, job_id, status, error, shot):
         fields = dict(status=status, error=error, finished_at=db.now(), step=None)
@@ -535,7 +627,7 @@ class Manager:
                         db.meta_set("next_cross_check_at", db.ts(
                             now + timedelta(minutes=config.get("CROSS_CHECK_INTERVAL_MINUTES"))))
                 last_maint = db.parse(db.meta_get("last_maintenance"))
-                if not last_maint or now - last_maint > timedelta(days=1):
+                if not last_maint or now - last_maint > timedelta(hours=1):
                     db.meta_set("last_maintenance", db.now())
                     await asyncio.to_thread(self._maintenance)
             except asyncio.CancelledError:
@@ -560,16 +652,20 @@ class Manager:
 
     @staticmethod
     def _maintenance():
-        """Dọn screenshot / event cũ để ổ không đầy dần."""
-        cutoff = time.time() - config.get("SCREENSHOT_KEEP_DAYS") * 86400
+        """Mỗi giờ: xóa mọi dữ liệu quá DATA_RETENTION_HOURS giờ (job đã xong, lịch sử kiểm tra, nhật ký, ảnh),
+        trừ job còn chờ / đang chạy và ảnh bằng chứng của acc đang bị chặn; rồi thu gọn file DB."""
+        hours = config.get("DATA_RETENTION_HOURS")
+        cutoff = time.time() - hours * 3600
+        keep = db.referenced_screenshots()
         removed = 0
         for entry in os.scandir(config.SCREENSHOTS_DIR):
             try:
-                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                if entry.is_file() and entry.name not in keep and entry.stat().st_mtime < cutoff:
                     os.remove(entry.path)
                     removed += 1
             except OSError:
                 pass
-        db.prune(config.get("EVENT_KEEP_DAYS"))
-        if removed:
-            ev.info("system", f"dọn {removed} screenshot cũ")
+        n = db.prune(hours)
+        if removed or n["jobs"] or n["events"]:
+            ev.log.info(f"[system] dọn dữ liệu quá {hours} giờ: {n['jobs']} job, {n['checks']} lượt kiểm tra, "
+                        f"{n['events']} nhật ký, {removed} ảnh")

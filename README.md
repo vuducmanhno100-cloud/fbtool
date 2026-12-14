@@ -23,6 +23,17 @@ nút Bình luận ở thanh bên video để mở khung comment.
 Trước khi bấm gửi, tool kiểm tra ô nhập phải khớp đúng nội dung (không thiếu, không bị nhân đôi); không khớp thì xóa ô và báo lỗi.
 Mở thư mục dữ liệu: chuột phải icon khay hệ thống.
 
+Kiểm tra comment: sau khi đăng, tool lấy **comment_id** (từ phản hồi của Facebook, dự phòng từ link trên trang) và
+link `...?comment_id=...`. Từ phút thứ `VERIFY_AFTER_MINUTES` (10), các acc **khác** bốc ngẫu nhiên comment để kiểm tra
+(mỗi acc ~`CHECKS_PER_HOUR_PER_ACC`/giờ, comment chờ càng lâu càng dễ được bốc, 1 acc không kiểm tra 1 comment 2 lần,
+chủ comment không tự kiểm tra). Mở đúng comment theo ID nên không nhầm với comment cùng nội dung của acc khác.
+1 acc khác thấy → Hiển thị; `HIDDEN_CONFIRMATIONS` (2) acc khác không thấy → Bị ẩn; mới 1 acc → Nghi bị ẩn.
+Quá `VERIFY_DEADLINE_MINUTES` (120) chưa ai bốc thì giao ngay; không còn acc khác thì chủ tự kiểm tra (chỉ biết còn / bị xóa).
+Mỗi comment tối đa 2 ảnh (ảnh đầu + ảnh bằng chứng khi phát hiện bị ẩn), lưu JPEG.
+
+Dữ liệu chỉ giữ `DATA_RETENTION_HOURS` (24) giờ: mỗi giờ tool xóa job đã xong, lịch sử kiểm tra, nhật ký và ảnh quá hạn
+(giữ job còn chờ / đang chạy và ảnh bằng chứng của acc đang bị chặn), rồi thu gọn file DB.
+
 Tiết kiệm RAM: trình duyệt của mỗi tài khoản chỉ mở khi có việc (job, kiểm tra, Fix) và tự đóng sau
 `BROWSER_IDLE_CLOSE_MINUTES` phút rảnh (mặc định 3; đặt 0 trong config.json để luôn mở).
 
@@ -92,4 +103,4 @@ assets/app.ico
 ```
 
 Các chuỗi nhận diện hạn chế (`RESTRICTION_PATTERNS`...) chỉnh được trong `config.json` không cần build lại.
-`config.json` chỉ lưu phần khác mặc định. Screenshot cũ hơn `SCREENSHOT_KEEP_DAYS`, event cũ hơn `EVENT_KEEP_DAYS` tự dọn.
+`config.json` chỉ lưu phần khác mặc định.

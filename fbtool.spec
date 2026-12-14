@@ -16,7 +16,7 @@ VERSION = re.search(r'__version__ = "([^"]+)"', open("fbtool/__init__.py", encod
 vtuple = tuple((list(map(int, re.findall(r"\d+", VERSION))) + [0, 0, 0, 0])[:4])
 
 datas = [("build/seed.db", "."), ("assets/app.ico", "assets")]
-binaries, hiddenimports = [], []
+binaries, hiddenimports = [], ["PIL.ImageTk"]  # xem ảnh JPEG trong cửa sổ
 # Camoufox import lười nhiều module con + đọc file dữ liệu (fingerprint, locale) lúc chạy;
 # pystray chọn backend (_win32) lúc chạy nên PyInstaller không tự thấy.
 for pkg in ("camoufox", "playwright", "fpgen", "language_tags", "ua_parser", "pystray"):

@@ -1,10 +1,11 @@
 """Thao tác trang Facebook dùng chung cho comment job / health / visibility.
 FB đổi giao diện thì sửa selector ở file này."""
 import asyncio
+import base64
 import os
 import re
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.async_api import Page
 
@@ -84,9 +85,10 @@ async def goto(page: Page, url: str):
 
 
 async def screenshot(page: Page, name: str) -> str | None:
-    fn = f"{name}_{int(time.time() * 1000)}.png"
+    """JPEG 60%: nhẹ hơn PNG ~5-8 lần, đủ rõ để đọc chữ."""
+    fn = f"{name}_{int(time.time() * 1000)}.jpg"
     try:
-        await page.screenshot(path=os.path.join(config.SCREENSHOTS_DIR, fn))
+        await page.screenshot(path=os.path.join(config.SCREENSHOTS_DIR, fn), type="jpeg", quality=60)
         return fn
     except Exception:
         return None
@@ -254,6 +256,90 @@ async def switch_sort_all(page: Page) -> bool:
     return False
 
 
+# ------------------------------------------------------------ comment_id
+# Facebook ghi ID comment theo 2 dạng: số ("1234567890") hoặc base64 của "comment:<post>_<comment>"
+# (luôn bắt đầu bằng "Y29tbWVudDo"). Tool luôn quy về dạng số.
+_B64_COMMENT_PREFIX = "Y29tbWVudDo"
+_DROP_PARAMS = {"comment_id", "reply_comment_id", "notif_id", "notif_t", "ref", "mibextid", "rdid", "share_url",
+                "paipv", "eav", "sfnsn", "extid", "acontext"}
+
+
+def normalize_comment_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return raw
+    if raw.startswith(_B64_COMMENT_PREFIX):
+        try:
+            decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "ignore")
+        except Exception:
+            return None
+        tail = decoded.split(":", 1)[-1].split("_")[-1]
+        return tail if tail.isdigit() else None
+    return None
+
+
+def extract_comment_id(graphql_body: str) -> str | None:
+    """ID comment vừa tạo, đọc từ phản hồi GraphQL của lệnh tạo comment."""
+    for m in re.finditer(r'"id"\s*:\s*"(' + _B64_COMMENT_PREFIX + r'[A-Za-z0-9+/=_-]+)"', graphql_body or ""):
+        cid = normalize_comment_id(m.group(1))
+        if cid:
+            return cid
+    m = re.search(r'"legacy_fbid"\s*:\s*"(\d+)"', graphql_body or "")
+    return m.group(1) if m else None
+
+
+def comment_id_from_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    return normalize_comment_id(dict(parse_qsl(urlparse(url).query)).get("comment_id"))
+
+
+def comment_permalink(page_url: str, comment_id: str) -> str:
+    """Link bài / reel + ?comment_id=... — bỏ tham số theo dõi gắn với phiên người đăng (__cft__, __tn__...)
+    để acc khác mở được. Giữ tham số cần thiết của bài (vd story_fbid, id của permalink.php)."""
+    u = urlparse(page_url)
+    params = [(k, v) for k, v in parse_qsl(u.query) if not k.startswith("__") and k not in _DROP_PARAMS]
+    params.append(("comment_id", comment_id))
+    return urlunparse(u._replace(query=urlencode(params), fragment=""))
+
+
+# Tìm comment theo ID: mọi link trong comment (thời gian "Vừa xong", "Trả lời"...) đều mang comment_id
+_FIND_ID_JS = """
+(target) => {
+  const norm = v => {
+    if (!v) return null;
+    if (/^\\d+$/.test(v)) return v;
+    if (v.startsWith('""" + _B64_COMMENT_PREFIX + """')) {
+      try { const t = atob(v.replace(/-/g, '+').replace(/_/g, '/')).split(':').pop().split('_').pop();
+            return /^\\d+$/.test(t) ? t : null; } catch (e) { return null; }
+    }
+    return null;
+  };
+  for (const a of document.querySelectorAll('a[href*="comment_id="]')) {
+    let id = null;
+    try { id = norm(new URL(a.href).searchParams.get('comment_id')); } catch (e) {}
+    if (id === target && !a.closest('[contenteditable="true"]')) return true;
+  }
+  return false;
+}
+"""
+
+
+async def find_comment_by_id(page: Page, comment_id: str, scrolls: int = 3) -> bool:
+    for i in range(scrolls + 1):
+        try:
+            if await page.evaluate(_FIND_ID_JS, comment_id):
+                return True
+        except Exception:
+            pass
+        if i < scrolls:
+            await _scroll_comments(page)
+            await asyncio.sleep(1.5)
+    return False
+
+
 # Bỏ qua phần tử nằm trong [contenteditable] (ô nhập) để không nhận nhầm
 # chữ còn kẹt trong ô khi Enter không gửi được.
 _FIND_JS = """
@@ -266,12 +352,10 @@ _FIND_JS = """
     if (norm(el.innerText).includes(needle) && (!best || el.innerText.length < best.innerText.length)) best = el;
   }
   if (!best) return {found: false};
-  let link = null;
-  for (let node = best, i = 0; node && i < 15; i++, node = node.parentElement) {
-    const a = node.querySelector && node.querySelector('a[href*="comment_id"]');
-    if (a) { link = a.href; break; }
-  }
-  return {found: true, permalink: link};
+  // link comment_id chỉ lấy trong khối của chính comment đó (role="article"), tránh lấy nhầm comment bên cạnh
+  const art = best.closest('[role="article"]');
+  const a = art && art.querySelector('a[href*="comment_id="]');
+  return {found: true, permalink: a ? a.href : null};
 }
 """
 

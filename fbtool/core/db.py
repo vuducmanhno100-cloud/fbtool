@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from .. import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -77,6 +77,17 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 MIGRATIONS: dict[int, str] = {
     1: "ALTER TABLE accounts_status ADD COLUMN fb_name TEXT;",  # tên Facebook hiển thị thay cho acc1, acc2...
     2: "ALTER TABLE jobs ADD COLUMN verify_at TIMESTAMP;",  # lúc kiểm tra lại comment (sau khi đăng N phút)
+    3: """
+        ALTER TABLE jobs ADD COLUMN comment_id TEXT;
+        CREATE TABLE IF NOT EXISTS comment_checks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER NOT NULL, checker TEXT NOT NULL,
+            result TEXT NOT NULL,          -- visible / hidden / unverified
+            method TEXT,                   -- id (theo comment_id) / text (theo nội dung, kém chắc chắn hơn)
+            note TEXT, screenshot TEXT, checked_at TIMESTAMP NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cc_job ON comment_checks(job_id, checker);
+    """,
 }
 
 _conn: sqlite3.Connection | None = None
@@ -118,6 +129,7 @@ def build_seed(path: str):
     if os.path.exists(path):
         os.remove(path)
     conn = sqlite3.connect(path)
+    conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     _apply_schema(conn)
     conn.commit()
     conn.execute("VACUUM")
@@ -132,6 +144,10 @@ def init():
             shutil.copyfile(seed, config.DB_PATH)
     conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None, timeout=10)
     conn.row_factory = sqlite3.Row
+    if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+        # bật INCREMENTAL để sau khi xóa dữ liệu cũ trả lại dung lượng cho ổ đĩa (cần VACUUM 1 lần để đổi chế độ)
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("VACUUM")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     _apply_schema(conn)
@@ -180,12 +196,28 @@ def backup_to(path: str):
         dst.close()
 
 
-def prune(event_days: int, history_days: int = 90):
-    t_ev = ts(datetime.now() - timedelta(days=event_days))
-    t_hist = ts(datetime.now() - timedelta(days=history_days))
-    x("DELETE FROM events WHERE created_at < ?", (t_ev,))
-    x("DELETE FROM health_checks WHERE started_at < ?", (t_hist,))
-    x("DELETE FROM cross_checks WHERE created_at < ?", (t_hist,))
+def prune(hours: int) -> dict:
+    """Xóa dữ liệu quá `hours` giờ (giữ job còn chờ / đang chạy / đang được kiểm tra), rồi trả dung lượng cho ổ đĩa."""
+    cutoff = ts(datetime.now() - timedelta(hours=hours))
+    old_jobs = "SELECT id FROM jobs WHERE status IN ('done','failed','cancelled','uncertain') " \
+               "AND visibility != 'checking' AND COALESCE(finished_at, created_at) < ?"
+    n = {
+        "checks": x(f"DELETE FROM comment_checks WHERE checked_at < ? OR job_id IN ({old_jobs})", (cutoff, cutoff)),
+        "jobs": x(f"DELETE FROM jobs WHERE id IN ({old_jobs})", (cutoff,)),
+        "events": x("DELETE FROM events WHERE created_at < ?", (cutoff,)),
+        "health": x("DELETE FROM health_checks WHERE started_at < ?", (cutoff,)),
+        "cross": x("DELETE FROM cross_checks WHERE created_at < ?", (cutoff,)),
+    }
+    with _lock:
+        _c().execute("PRAGMA wal_checkpoint(TRUNCATE)")  # gộp WAL vào DB, file -wal về 0
+        _c().execute("PRAGMA incremental_vacuum")        # trả trang trống cho ổ đĩa
+    return n
+
+
+def referenced_screenshots() -> set[str]:
+    """Ảnh đang được dùng làm bằng chứng của acc — không xóa dù đã cũ."""
+    return {r["evidence_screenshot"] for r in q("SELECT evidence_screenshot FROM accounts_status "
+                                                "WHERE evidence_screenshot IS NOT NULL")}
 
 
 # ---------------------------------------------------------------- meta
@@ -283,15 +315,40 @@ def recover_jobs():
     """Chạy lúc khởi động, trước khi start worker."""
     failed, uncertain = close_running_jobs()
     queued = q1("SELECT COUNT(*) c FROM jobs WHERE status='queued'")["c"]
-    x("UPDATE jobs SET visibility='pending' WHERE visibility='checking'")  # kiểm tra bị ngắt → làm lại
+    # lượt kiểm tra bị ngắt giữa chừng → trả về hàng đợi (giữ trạng thái "nghi bị ẩn" nếu đã có acc không thấy)
+    x("""UPDATE jobs SET visibility = CASE WHEN EXISTS (SELECT 1 FROM comment_checks c WHERE c.job_id = jobs.id
+         AND c.result = 'hidden') THEN 'suspect' ELSE 'pending' END WHERE visibility = 'checking'""")
     x("""UPDATE jobs SET visibility='unverified' WHERE status IN ('done','uncertain')
          AND visibility='pending' AND verify_at IS NULL""")
     return failed, uncertain, queued
 
 
-def due_verifications(limit=20):
-    return q("""SELECT * FROM jobs WHERE status IN ('done','uncertain') AND visibility='pending'
-                AND verify_at IS NOT NULL AND verify_at <= ? ORDER BY verify_at LIMIT ?""", (now(), limit))
+def verify_pool(within_hours: int) -> list[dict]:
+    """Comment đủ tuổi để kiểm tra (verify_at đã tới), chưa có kết luận cuối, đăng trong `within_hours` giờ."""
+    since = ts(datetime.now() - timedelta(hours=within_hours))
+    return q("""SELECT * FROM jobs WHERE status IN ('done','uncertain') AND visibility IN ('pending','suspect')
+                AND verify_at IS NOT NULL AND verify_at <= ? AND finished_at > ? ORDER BY verify_at""",
+             (now(), since))
+
+
+def add_comment_check(job_id, checker, result, method, note=None, screenshot=None):
+    x("""INSERT INTO comment_checks(job_id,checker,result,method,note,screenshot,checked_at)
+         VALUES(?,?,?,?,?,?,?)""", (job_id, checker, result, method, note, screenshot, now()))
+
+
+def comment_checks(job_id) -> list[dict]:
+    return q("SELECT * FROM comment_checks WHERE job_id=? ORDER BY id", (job_id,))
+
+
+def checkers_of(job_ids: list[int]) -> dict[int, set[str]]:
+    """{job_id: {acc đã kiểm tra}} — 1 acc không kiểm tra lại cùng 1 comment."""
+    if not job_ids:
+        return {}
+    marks = ",".join("?" * len(job_ids))
+    out: dict[int, set[str]] = {}
+    for r in q(f"SELECT job_id, checker FROM comment_checks WHERE job_id IN ({marks})", tuple(job_ids)):
+        out.setdefault(r["job_id"], set()).add(r["checker"])
+    return out
 
 
 # ---------------------------------------------------------------- accounts_status

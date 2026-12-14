@@ -21,7 +21,7 @@ STATUS_LABEL = {
 JOB_LABEL = {"queued": "Chờ", "running": "Đang chạy", "done": "Đã đăng", "failed": "Lỗi",
              "uncertain": "Chưa chắc", "cancelled": "Đã hủy"}
 VIS_LABEL = {"visible": "Hiển thị", "hidden": "Bị ẩn ⚠", "unverified": "Chưa kiểm tra được", "pending": "Chờ kiểm tra",
-             "checking": "Đang kiểm tra"}
+             "checking": "Đang kiểm tra", "suspect": "Nghi bị ẩn (chờ acc khác xác nhận)"}
 
 
 def apply_theme(root: tk.Tk):

@@ -59,9 +59,11 @@ class JobsView(ttk.Frame):
             if j["status"] in ("done", "uncertain"):
                 vis = j["visibility"]
                 if vis == "pending" and j.get("verify_at"):
-                    st += f" · kiểm tra lúc {j['verify_at'][11:16]}"
+                    st += f" · kiểm tra từ {j['verify_at'][11:16]}"
                 elif vis == "checking":
                     st += " · đang kiểm tra"
+                elif vis == "suspect":
+                    st += " · nghi bị ẩn"
                 elif vis == "hidden":
                     st += " · bị ẩn ⚠"
                 elif vis == "visible":
@@ -115,5 +117,5 @@ class JobsView(ttk.Frame):
         elif key == "shot" and j["screenshot"]:
             ImageViewer(self, j["screenshot"])
         elif key == "detail":
-            JobDetailDialog(self, self.svc.job(jid) or j, self.labels)
+            JobDetailDialog(self, self.svc.job(jid) or j, self.labels, self.svc.job_checks(jid))
         self.app.refresh_soon()

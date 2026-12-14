@@ -1,5 +1,4 @@
 """Hộp thoại: cấu hình acc, thêm acc, lịch sử, chi tiết job, xem ảnh."""
-import math
 import os
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -125,16 +124,22 @@ class ImageViewer(_Dialog):
         path = os.path.join(config.SCREENSHOTS_DIR, os.path.basename(filename))
         if not os.path.exists(path):
             self.destroy()
-            messagebox.showinfo("Ảnh chụp", "Ảnh không còn (đã bị dọn sau SCREENSHOT_KEEP_DAYS ngày).", parent=parent)
+            messagebox.showinfo("Ảnh chụp", "Ảnh không còn (dữ liệu quá DATA_RETENTION_HOURS giờ đã được dọn).",
+                                parent=parent)
             return
-        img = tk.PhotoImage(file=path)
-        factor = max(1, math.ceil(max(img.width() / self.MAX_W, img.height() / self.MAX_H)))
-        self.img = img.subsample(factor) if factor > 1 else img
+        from PIL import Image, ImageTk  # Tk tự đọc được PNG nhưng không đọc được JPEG
+        with Image.open(path) as im:
+            full = im.size
+            # vừa màn hình (chừa chỗ cho thanh nút + taskbar)
+            im.thumbnail((min(self.MAX_W, int(self.winfo_screenwidth() * 0.85)),
+                          min(self.MAX_H, int(self.winfo_screenheight() * 0.75))))
+            self.img = ImageTk.PhotoImage(im)
+        factor = full[0] / self.img.width()
         ttk.Label(self.body, image=self.img).pack()
         bar = ttk.Frame(self.body)
         bar.pack(fill="x", pady=(8, 0))
-        if factor > 1:
-            ttk.Label(bar, text=f"thu nhỏ 1/{factor}", style="Muted.TLabel").pack(side="left")
+        if factor > 1.01:
+            ttk.Label(bar, text=f"thu nhỏ còn {100 / factor:.0f}%", style="Muted.TLabel").pack(side="left")
         ttk.Button(bar, text="Đóng", command=self.destroy).pack(side="right")
         ttk.Button(bar, text="Mở bằng app xem ảnh", command=lambda: winutil.open_path(path)).pack(side="right", padx=6)
         self.present()
@@ -174,7 +179,7 @@ class HistoryDialog(_Dialog):
 
 
 class JobDetailDialog(_Dialog):
-    def __init__(self, parent, job: dict, labels: dict):
+    def __init__(self, parent, job: dict, labels: dict, checks: list[dict]):
         super().__init__(parent, f"Job #{job['id']}", modal=False)
         rows = [
             ("Tài khoản", labels.get(job["account"], job["account"])), ("Trạng thái", JOB_LABEL.get(job["status"], job["status"])),
@@ -183,7 +188,11 @@ class JobDetailDialog(_Dialog):
                 if job["visibility_checked_by"] else "")),
             ("Tạo lúc", job["created_at"]), ("Bắt đầu", job["started_at"] or "—"),
             ("Kết thúc", job["finished_at"] or "—"), ("Kiểm tra lại lúc", job.get("verify_at") or "—"),
-            ("Lần thử lại", job["attempts"]),
+            ("Lần thử lại", job["attempts"]), ("Comment ID", job.get("comment_id") or "chưa lấy được"),
+            ("Các lần kiểm tra", "\n".join(
+                f"{c['checked_at'][11:16]} · {labels.get(c['checker'], c['checker'])}: "
+                f"{VIS_LABEL.get(c['result'], c['result'])}{'' if c['method'] == 'id' else ' (theo nội dung)'}"
+                + (f" — {c['note']}" if c["note"] else "") for c in checks) or "chưa có"),
             ("Bước / lỗi", job["step"] or job["error"] or "—"),
         ]
         for i, (k, v) in enumerate(rows):
