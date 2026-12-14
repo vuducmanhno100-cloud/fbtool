@@ -86,6 +86,8 @@ class Service:
                 need_fix=st["status"] in config.NEED_FIX_STATUSES,
                 queued=db.count_queued(acc),
                 busy=bool(rt and rt.page_lock.locked()),
+                today_comments=db.count_comments_today_account(acc),
+                daily_limit=config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY"),
             )
             out.append(st)
         return out
@@ -251,6 +253,82 @@ class Service:
         if not keep_profile:
             shutil.rmtree(self.browser.profile_dir(acc), ignore_errors=True)
         ev.warn("account", f"đã xóa {name} khỏi tool (giữ profile: {keep_profile})", account=acc)
+        # ══════════════════════════════════════════════════════════════
+    # AUTO COMMENT — keywords / watchers / stats
+    # ══════════════════════════════════════════════════════════════
+    @staticmethod
+    def keywords() -> list[dict]:
+        return db.list_keywords()
+
+    async def save_keyword(self, kid, keyword, comment_text, priority=0, enabled=True):
+        keyword, comment_text = (keyword or "").strip(), (comment_text or "").strip()
+        if not keyword or not comment_text:
+            raise ServiceError("Từ khóa và comment không được trống", code="invalid")
+        if kid:
+            if not db.get_keyword(kid):
+                raise ServiceError("Không có từ khóa này")
+            db.update_keyword(kid, keyword=keyword, comment_text=comment_text,
+                              priority=int(priority), enabled=bool(enabled))
+        else:
+            kid = db.create_keyword(keyword, comment_text, int(priority), bool(enabled))
+        ev.info("auto", f"lưu keyword '{keyword[:40]}'")
+        return kid
+
+    async def delete_keyword(self, kid):
+        db.delete_keyword(kid)
+
+    @staticmethod
+    def watchers() -> list[dict]:
+        return db.list_watchers()
+
+    async def save_watcher(self, wid, group_url, account, interval_minutes=30,
+                           max_scrolls=5, enabled=True):
+        self._require_acc(account)
+        url = (group_url or "").strip()
+        if "facebook.com/groups/" not in url:
+            raise ServiceError("Link phải là group facebook (facebook.com/groups/...)",
+                               code="invalid")
+        if interval_minutes < 5:
+            raise ServiceError("Chu kỳ tối thiểu 5 phút", code="invalid")
+        if not 1 <= max_scrolls <= 20:
+            raise ServiceError("Scroll mỗi scan trong khoảng 1–20", code="invalid")
+        if wid:
+            if not db.get_watcher(wid):
+                raise ServiceError("Không có nhóm này")
+            db.update_watcher(wid, group_url=url, account=account,
+                              interval_minutes=int(interval_minutes),
+                              max_scrolls=int(max_scrolls), enabled=bool(enabled))
+        else:
+            try:
+                wid = db.create_watcher(url, account, int(interval_minutes), int(max_scrolls))
+            except Exception as e:
+                if "UNIQUE" in str(e):
+                    raise ServiceError("Cặp (nhóm, acc) này đã tồn tại")
+                raise
+            if not enabled:
+                db.update_watcher(wid, enabled=False)
+        ev.info("auto", f"lưu watcher {url} → {account}", account=account)
+        return wid
+
+    async def delete_watcher(self, wid):
+        db.delete_watcher(wid)
+
+    def auto_stats(self) -> list[dict]:
+        limit = config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY")
+        limit_grp = config.get("AUTO_COMMENT_MAX_PER_GROUP_PER_DAY") or 0
+        out = []
+        for acc in config.accounts():
+            out.append({
+                "account": acc,
+                "label": self.label(acc),
+                "today": db.count_comments_today_account(acc),
+                "limit": limit,
+            })
+        return out
+
+    @staticmethod
+    def seen_posts(limit=100, group_url=None):
+        return db.list_seen_posts(limit, group_url)
 
     # ------------------------------------------------------------ hệ thống (core loop)
     async def update_now(self):

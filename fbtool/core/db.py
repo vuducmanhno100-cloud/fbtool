@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from .. import config
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -87,6 +87,49 @@ MIGRATIONS: dict[int, str] = {
             note TEXT, screenshot TEXT, checked_at TIMESTAMP NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_cc_job ON comment_checks(job_id, checker);
+    """,
+    4: """ 
+        CREATE TABLE IF NOT EXISTS keyword_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            keyword TEXT NOT NULL,
+            comment_text TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_keyword_enabled
+            ON keyword_rules(enabled, priority DESC);
+
+        CREATE TABLE IF NOT EXISTS group_watchers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_url TEXT NOT NULL,
+            account TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            interval_minutes INTEGER NOT NULL DEFAULT 30,
+            max_scrolls INTEGER NOT NULL DEFAULT 5,
+            last_scan_at TIMESTAMP,
+            next_scan_at TIMESTAMP,
+            last_scan_result TEXT,
+            created_at TIMESTAMP NOT NULL,
+            UNIQUE(group_url, account)
+        );
+        CREATE INDEX IF NOT EXISTS idx_watcher_due
+            ON group_watchers(enabled, next_scan_at);
+
+        CREATE TABLE IF NOT EXISTS seen_posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id TEXT NOT NULL UNIQUE,
+            group_url TEXT NOT NULL,
+            post_url TEXT NOT NULL,
+            post_excerpt TEXT,
+            matched_keyword TEXT,
+            job_id INTEGER,
+            account TEXT,
+            status TEXT NOT NULL DEFAULT 'seen',
+            first_seen_at TIMESTAMP NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_seen_posts_group
+            ON seen_posts(group_url, first_seen_at);
     """,
 }
 
@@ -231,11 +274,10 @@ def meta_set(key, value):
       (key, value))
 
 
-# ---------------------------------------------------------------- jobs
-def create_job(account, post_url, comment_text) -> int:
-    return x("INSERT INTO jobs(account,post_url,comment_text,status,created_at) VALUES(?,?,?,'queued',?)",
-             (account, post_url, comment_text, now()))
-
+def create_job(account, post_url, comment_text, not_before=None) -> int:
+    return x("INSERT INTO jobs(account,post_url,comment_text,status,not_before,created_at) "
+             "VALUES(?,?,?,'queued',?,?)",
+             (account, post_url, comment_text, not_before, now()))
 
 def get_job(job_id):
     return q1("SELECT * FROM jobs WHERE id=?", (job_id,))
@@ -421,3 +463,137 @@ def events_since(since_id, limit=200):
 
 def recent_events(limit=200):
     return list(reversed(q("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))))
+# ══════════════════════════════════════════════════════════════
+# AUTO COMMENT — keyword_rules
+# ══════════════════════════════════════════════════════════════
+def create_keyword(keyword, comment_text, priority=0, enabled=True) -> int:
+    return x("INSERT INTO keyword_rules(keyword,comment_text,priority,enabled,created_at) "
+             "VALUES(?,?,?,?,?)",
+             (keyword.strip(), comment_text.strip(), int(priority),
+              1 if enabled else 0, now()))
+
+
+def list_keywords(only_enabled=False):
+    sql = "SELECT * FROM keyword_rules"
+    if only_enabled:
+        sql += " WHERE enabled=1"
+    sql += " ORDER BY priority DESC, id DESC"
+    return q(sql)
+
+
+def get_keyword(kid):
+    return q1("SELECT * FROM keyword_rules WHERE id=?", (kid,))
+
+
+def update_keyword(kid, **fields):
+    if not fields:
+        return
+    if "enabled" in fields:
+        fields["enabled"] = 1 if fields["enabled"] else 0
+    cols = ", ".join(f"{k}=?" for k in fields)
+    x(f"UPDATE keyword_rules SET {cols} WHERE id=?", (*fields.values(), kid))
+
+
+def delete_keyword(kid):
+    x("DELETE FROM keyword_rules WHERE id=?", (kid,))
+
+
+# ══════════════════════════════════════════════════════════════
+# AUTO COMMENT — group_watchers
+# ══════════════════════════════════════════════════════════════
+def create_watcher(group_url, account, interval_minutes=30, max_scrolls=5) -> int:
+    next_at = ts(datetime.now() + timedelta(minutes=interval_minutes))
+    return x("""INSERT INTO group_watchers(group_url,account,interval_minutes,
+                max_scrolls,next_scan_at,created_at) VALUES(?,?,?,?,?,?)""",
+             (group_url.strip(), account, int(interval_minutes),
+              int(max_scrolls), next_at, now()))
+
+
+def list_watchers():
+    return q("SELECT * FROM group_watchers ORDER BY id DESC")
+
+
+def get_watcher(wid):
+    return q1("SELECT * FROM group_watchers WHERE id=?", (wid,))
+
+
+def update_watcher(wid, **fields):
+    if not fields:
+        return
+    if "enabled" in fields:
+        fields["enabled"] = 1 if fields["enabled"] else 0
+    cols = ", ".join(f"{k}=?" for k in fields)
+    x(f"UPDATE group_watchers SET {cols} WHERE id=?", (*fields.values(), wid))
+
+
+def delete_watcher(wid):
+    x("DELETE FROM group_watchers WHERE id=?", (wid,))
+
+
+def due_watchers():
+    return q("""SELECT * FROM group_watchers
+                WHERE enabled=1 AND (next_scan_at IS NULL OR next_scan_at <= ?)
+                ORDER BY next_scan_at""", (now(),))
+
+
+# ══════════════════════════════════════════════════════════════
+# AUTO COMMENT — seen_posts
+# ══════════════════════════════════════════════════════════════
+def try_mark_seen(post_id, group_url, post_url, excerpt, account) -> bool:
+    with _lock:
+        cur = _conn.execute(
+            """INSERT OR IGNORE INTO seen_posts
+               (post_id,group_url,post_url,post_excerpt,account,status,first_seen_at)
+               VALUES(?,?,?,?,?,'seen',?)""",
+            (post_id, group_url, post_url, excerpt, account, now()),
+        )
+        return cur.rowcount > 0    # ← dùng rowcount, không dùng lastrowid
+
+
+def update_seen_post(post_id, **fields):
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    x(f"UPDATE seen_posts SET {cols} WHERE post_id=?", (*fields.values(), post_id))
+
+
+def list_seen_posts(limit=100, group_url=None):
+    sql, p = "SELECT * FROM seen_posts", []
+    if group_url:
+        sql += " WHERE group_url=?"
+        p.append(group_url)
+    sql += " ORDER BY id DESC LIMIT ?"
+    p.append(limit)
+    return q(sql, p)
+
+
+def cleanup_seen_posts(days=60):
+    cutoff = ts(datetime.now() - timedelta(days=days))
+    return x("DELETE FROM seen_posts WHERE first_seen_at < ?", (cutoff,))
+
+
+# ══════════════════════════════════════════════════════════════
+# AUTO COMMENT — counters
+# ══════════════════════════════════════════════════════════════
+def count_comments_today_account(account) -> int:
+    """Số comment done hôm nay của acc (tất cả nguồn — manual + auto)."""
+    return q1("""SELECT COUNT(*) c FROM jobs
+                 WHERE account=? AND status='done'
+                 AND DATE(finished_at) = DATE('now','localtime')""", (account,))["c"]
+
+
+def count_comments_today_group(group_url) -> int:
+    """Số comment done hôm nay liên quan group (chỉ auto, join seen_posts)."""
+    return q1("""SELECT COUNT(*) c FROM seen_posts sp
+                 JOIN jobs j ON j.id = sp.job_id
+                 WHERE sp.group_url=? AND j.status='done'
+                 AND DATE(j.finished_at) = DATE('now','localtime')""", (group_url,))["c"]
+
+
+def next_scheduled_time(account) -> datetime | None:
+    """Thời điểm job gần nhất đã schedule/chạy của acc (hôm nay).
+    Dùng để tính not_before cho auto-comment — đảm bảo cách nhau >= interval."""
+    r = q1("""SELECT MAX(COALESCE(not_before, finished_at, started_at)) t
+              FROM jobs WHERE account=? AND status IN ('queued','running','done')
+              AND DATE(created_at) = DATE('now','localtime')""", (account,))
+    return parse(r["t"]) if r and r["t"] else None

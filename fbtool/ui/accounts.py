@@ -14,8 +14,12 @@ class AccountsView(ttk.LabelFrame):
         super().__init__(parent, text="Tài khoản", padding=8)
         self.app, self.svc = app, app.svc
         self.rows: dict[str, dict] = {}
-        self.tree = scrolled_tree(self, [("name", "Tài khoản", 260, "w"), ("status", "Trạng thái", 260, "w"),
-                                         ("checked", "Kiểm tra lúc", 160, "w")], height=5)
+        self.tree = scrolled_tree(self, [
+            ("name", "Tài khoản", 220, "w"),
+            ("status", "Trạng thái", 220, "w"),
+            ("today", "Cmt hôm nay", 100, "center"),
+            ("checked", "Kiểm tra lúc", 130, "w"),
+        ], height=5)
         self.tree.tag_configure("ok", foreground=COLORS["ok"])
         self.tree.tag_configure("warn", foreground=COLORS["warn"])
         self.tree.tag_configure("err", foreground=COLORS["err"], background=COLORS["blocked_bg"])
@@ -53,7 +57,7 @@ class AccountsView(ttk.LabelFrame):
                 elif a["queued"]:
                     status += f" · {a['queued']} job chờ"
             tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" else "warn")
-            out.append((a["account"], (a["label"], status, ago(a["last_checked"])), (tag,)))
+            out.append((a["account"], (a["label"], status,f"{a['today_comments']}/{a['daily_limit']}",ago(a["last_checked"])), (tag,)))
         sync_tree(self.tree, out)
         self._update_buttons()
 

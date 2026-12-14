@@ -5,6 +5,7 @@ import base64
 import os
 import re
 import time
+import random
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from playwright.async_api import Page
@@ -286,8 +287,7 @@ def extract_comment_id(graphql_body: str) -> str | None:
         cid = normalize_comment_id(m.group(1))
         if cid:
             return cid
-    m = re.search(r'"legacy_fbid"\s*:\s*"(\d+)"', graphql_body or "")
-    return m.group(1) if m else None
+    return None
 
 
 def comment_id_from_url(url: str | None) -> str | None:
@@ -383,3 +383,89 @@ async def needs_join_group(page: Page) -> bool:
     if find_pattern(await body_text(page), config.get("JOIN_GROUP_PATTERNS")) is None:
         return False
     return await page.locator('div[role="textbox"][contenteditable="true"]').count() == 0
+# ══════════════════════════════════════════════════════════════
+# AUTO COMMENT — human-like scroll + extract posts từ group feed
+# ══════════════════════════════════════════════════════════════
+GROUP_POST_CONTAINER_SELECTORS = [
+    'div[role="article"][aria-posinset]',
+    'div[role="feed"] > div > div[role="article"]',
+]
+
+
+async def human_scroll(page: Page, scrolls: int = 5, step_pause: float = 1.5):
+    """Scroll giống người đọc: random distance + step count, pause ngẫu nhiên,
+    10% xác suất scroll ngược lại (đọc kỹ)."""
+    for _ in range(scrolls):
+        dist = random.randint(1200, 2000)
+        steps = random.randint(3, 6)
+        step_dist = dist // steps
+        for _ in range(steps):
+            await page.mouse.wheel(0, step_dist)
+            await asyncio.sleep(random.uniform(0.06, 0.18))
+        await asyncio.sleep(random.uniform(step_pause, step_pause * 2))
+        if random.random() < 0.1:
+            await page.mouse.wheel(0, -random.randint(300, 800))
+            await asyncio.sleep(random.uniform(1.0, 2.0))
+
+
+async def extract_posts_from_feed(page: Page, max_posts: int = 20,
+                                  scrolls: int = 5, step_pause: float = 1.5) -> list[dict]:
+    """Scroll group feed, extract list {post_id, post_url, text}.
+    Best-effort — selector có thể gãy khi FB đổi UI."""
+    seen_ids = set()
+    results = []
+
+    for i in range(scrolls + 1):
+        articles = []
+        for sel in GROUP_POST_CONTAINER_SELECTORS:
+            try:
+                loc = page.locator(sel)
+                if await loc.count() > 0:
+                    articles = await loc.all()
+                    break
+            except Exception:
+                continue
+
+        for art in articles:
+            if len(results) >= max_posts:
+                break
+            try:
+                href = await art.evaluate("""el => {
+                    const a = el.querySelector('a[href*="/posts/"], a[href*="permalink"]');
+                    return a ? a.href : null;
+                }""")
+                if not href:
+                    continue
+                m = re.search(r'/(?:posts|permalink)/(\d+)', href)
+                if not m:
+                    continue
+                post_id = m.group(1)
+                if post_id in seen_ids:
+                    continue
+                seen_ids.add(post_id)
+
+                text = await art.evaluate("""el => {
+                    const divs = el.querySelectorAll('div[dir="auto"]');
+                    let t = '';
+                    for (const d of divs) {
+                        t += (d.innerText || '') + ' ';
+                        if (t.length > 500) break;
+                    }
+                    return t.trim();
+                }""")
+                if not text:
+                    continue
+
+                results.append({
+                    "post_id": post_id,
+                    "post_url": href.split("?")[0],
+                    "text": text,
+                })
+            except Exception:
+                continue
+
+        if len(results) >= max_posts or i >= scrolls:
+            break
+        await human_scroll(page, scrolls=1, step_pause=step_pause)
+
+    return results

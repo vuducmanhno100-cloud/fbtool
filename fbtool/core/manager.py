@@ -2,9 +2,11 @@
 import asyncio
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import unquote
 
 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
@@ -15,6 +17,9 @@ from . import fb
 from . import health
 from . import visibility
 from .browser import BrowserManager, ProfileMissing
+
+# Chỉ mutation tạo comment (vd useCometUFICreateCommentMutation), không nhận query/mutation khác có chữ comment.
+_CREATE_COMMENT_RE = re.compile(r"(Create\w*Comment|Comment\w*Create)\w*Mutation", re.I)
 
 
 class TaskCancelled(Exception):
@@ -51,7 +56,13 @@ def is_network_error(exc) -> bool:
         m = str(exc)
         return any(s in m for s in ("net::ERR", "NS_ERROR", "NS_BINDING", "Connection"))
     return False
-
+def match_keyword(text: str, rules: list[dict]) -> dict | None:
+    """Trả về rule priority cao nhất (bằng priority thì keyword dài thắng)."""
+    norm = fb.normalize(text)
+    matches = [r for r in rules if r["keyword"].lower() in norm]
+    if not matches:
+        return None
+    return max(matches, key=lambda r: (r["priority"], len(r["keyword"])))
 
 class Manager:
     def __init__(self, browser: BrowserManager):
@@ -419,6 +430,8 @@ class Manager:
                         await visibility.run_visibility(self, acc, task)
                     elif task["type"] == "cross":
                         await visibility.run_cross_check(self, acc, task["target"])
+                    elif task["type"] == "group_scan":
+                        await self._run_group_scan(acc, task["watcher_id"])
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -576,13 +589,17 @@ class Manager:
             try:
                 req = resp.request
                 name = req.headers.get("x-fb-friendly-name", "")
-                hint = (name + " " + (req.post_data or "")[:4000]).lower()
-                if "comment" not in hint or "create" not in hint:
+                if not name:
+                    m = re.search(r"fb_api_req_friendly_name=([^&]+)", req.post_data or "")
+                    name = unquote(m.group(1)) if m else ""
+                if not _CREATE_COMMENT_RE.search(name):
                     return
                 body = await resp.text()
                 cid = fb.extract_comment_id(body)
-                with open(os.path.join(config.LOG_DIR, "graphql_comment_sample.txt"), "w", encoding="utf-8") as f:
-                    f.write(f"{name}\n{resp.url}\nextracted={cid}\n\n{body[:20000]}")
+                sample = os.path.join(config.LOG_DIR, "graphql_comment_sample.txt")
+                if cid or not os.path.exists(sample):
+                    with open(sample, "w", encoding="utf-8") as f:
+                        f.write(f"{name}\n{resp.url}\nextracted={cid}\n\n{body[:20000]}")
                 if cid:
                     captured.update(id=cid, source=f"GraphQL {name}".strip())
             except Exception:
@@ -604,7 +621,109 @@ class Manager:
             level = {"failed": "error"}.get(status, "warn")
             ev.event(level, "job", f"{status.upper()}: {error}", account=job["account"],
                      job_id=job_id, screenshot=shot)
+        # ══════════════════════════════════════════════════════════════
+    # AUTO COMMENT — group scan
+    # ══════════════════════════════════════════════════════════════
+    async def _run_group_scan(self, acc, watcher_id):
+        """Scan group feed, extract posts, match keyword, tạo comment job
+        với not_before = 10 phút sau job gần nhất của acc. Chạy dưới page_lock[acc]."""
+        w = db.get_watcher(watcher_id)
+        if not w or not w["enabled"]:
+            return
 
+        # Dời next_scan NGAY để scheduler không push trùng trong lúc scan
+        interval_min = w["interval_minutes"] or config.get("GROUP_SCAN_INTERVAL_MINUTES")
+        db.update_watcher(watcher_id,
+                          next_scan_at=db.ts(datetime.now() + timedelta(minutes=interval_min)))
+
+        page = await self.browser.new_page(acc)
+        try:
+            await fb.goto(page, w["group_url"])
+            await self.step_pause()
+
+            kind = fb.url_kind(page.url)
+            if kind:
+                db.update_watcher(watcher_id, last_scan_result=f"skip: {kind}")
+                return
+            if await fb.content_unavailable(page):
+                db.update_watcher(watcher_id, last_scan_result="skip: content unavailable")
+                return
+            if await fb.needs_join_group(page):
+                db.update_watcher(watcher_id, last_scan_result="skip: chưa join group")
+                return
+
+            posts = await fb.extract_posts_from_feed(
+                page,
+                max_posts=config.get("GROUP_SCAN_MAX_POSTS_PER_SCAN"),
+                scrolls=w["max_scrolls"] or config.get("GROUP_SCAN_MAX_SCROLLS"),
+                step_pause=config.get("GROUP_SCAN_STEP_PAUSE_SECONDS"),
+            )
+
+            rules = db.list_keywords(only_enabled=True)
+            interval_s = config.get("AUTO_COMMENT_INTERVAL_SECONDS")
+            limit_acc = config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY")
+            limit_grp = config.get("AUTO_COMMENT_MAX_PER_GROUP_PER_DAY") or 0
+
+            new_count = matched = job_count = skipped_limit = 0
+            for post in posts:
+                if not db.try_mark_seen(post["post_id"], w["group_url"],
+                                        post["post_url"], post["text"][:200], acc):
+                    continue
+                new_count += 1
+
+                rule = match_keyword(post["text"], rules)
+                if not rule:
+                    continue
+                matched += 1
+
+                # Rate limit acc (auto)
+                if db.count_comments_today_account(acc) >= limit_acc:
+                    skipped_limit += 1
+                    db.update_seen_post(post["post_id"],
+                                        matched_keyword=rule["keyword"], status="skipped")
+                    ev.warn("auto", f"rate limit acc {acc} — skip {post['post_id']}",
+                            account=acc)
+                    continue
+                # Rate limit group (tuỳ chọn)
+                if limit_grp and db.count_comments_today_group(w["group_url"]) >= limit_grp:
+                    skipped_limit += 1
+                    db.update_seen_post(post["post_id"],
+                                        matched_keyword=rule["keyword"], status="skipped")
+                    ev.warn("auto", f"rate limit group {w['group_url']} — skip {post['post_id']}",
+                            account=acc)
+                    continue
+
+                # not_before: 10 phút sau job gần nhất HOẶC now+10 phút
+                earliest = datetime.now() + timedelta(seconds=interval_s)
+                last = db.next_scheduled_time(acc)
+                if last:
+                    after_last = last + timedelta(seconds=interval_s)
+                    if after_last > earliest:
+                        earliest = after_last
+
+                job_id = db.create_job(acc, post["post_url"], rule["comment_text"],
+                                       not_before=db.ts(earliest))
+                db.update_seen_post(post["post_id"],
+                                    matched_keyword=rule["keyword"],
+                                    job_id=job_id, status="comment_scheduled")
+                job_count += 1
+                ev.info("auto",
+                        f"khớp '{rule['keyword']}' → job #{job_id} (chạy {earliest:%H:%M})",
+                        account=acc, job_id=job_id)
+
+            db.update_watcher(
+                watcher_id,
+                last_scan_at=db.now(),
+                last_scan_result=(f"{new_count} bài mới, {matched} khớp, "
+                                  f"{job_count} job, {skipped_limit} skip limit"),
+            )
+            ev.info("auto", f"scan {w['group_url']}: {new_count} mới, {matched} khớp, "
+                            f"{job_count} job, {skipped_limit} skip limit", account=acc)
+        finally:
+            try:
+                await page.close()
+            except Exception:
+                pass
     # ------------------------------------------------------------ scheduler
     async def _scheduler(self):
         while not self.shutting_down:
@@ -620,6 +739,14 @@ class Manager:
                     nxt = db.parse(db.get_acc(acc)["next_check_at"])
                     if not nxt or now >= nxt:
                         self.push_health(acc, "scheduled")
+                                # Group scan — mỗi watcher đến hạn
+                for w in db.due_watchers():
+                    acc = w["account"]
+                    if not self.acc_active(acc):
+                        db.update_watcher(w["id"],
+                                          next_scan_at=db.ts(datetime.now() + timedelta(minutes=10)))
+                        continue
+                    self.push_bg(acc, {"type": "group_scan", "watcher_id": w["id"]})
                 if config.get("CROSS_CHECK_ENABLED"):
                     nxt = db.parse(db.meta_get("next_cross_check_at"))
                     if not nxt or now >= nxt:

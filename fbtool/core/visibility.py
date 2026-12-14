@@ -31,9 +31,14 @@ async def _look_for_comment(mgr, checker, job: dict, want_shot) -> tuple[str, st
                 return "unverified", None, f"{db.label(checker)} không mở được khung bình luận reel", method
         elif await fb.needs_join_group(page):
             return "unverified", None, f"{db.label(checker)} chưa join group", method
-        if cid:
-            found = await fb.find_comment_by_id(page, cid, scrolls=3)
-        else:
+        found = bool(cid) and await fb.find_comment_by_id(page, cid, scrolls=3)
+        if not found:  # không có ID, hoặc ID sai / Facebook đổi HTML → tìm theo nội dung rồi mới kết luận
+            if cid:
+                method = "id+text"
+                await fb.goto(page, job["post_url"])
+                await asyncio.sleep(2)
+                if fb.is_reel(page.url):
+                    await fb.open_comments(page)
             await fb.switch_sort_all(page)
             await asyncio.sleep(1)
             found = (await fb.find_comment_text(page, job["comment_text"], scrolls=5))["found"]

@@ -1,4 +1,6 @@
 """Cửa sổ chính. Luồng UI chỉ đọc DB và gửi tác vụ sang core; không bao giờ chờ core (không treo giao diện)."""
+from .keywords import KeywordsView
+from .watchers import WatchersView
 import queue
 import sys
 import threading
@@ -81,6 +83,12 @@ class MainWindow:
         nb = ttk.Notebook(paned)
         self.jobs = JobsView(nb, self)
         self.log = LogView(nb, self)
+        self.keywords = KeywordsView(nb, self)
+        self.watchers = WatchersView(nb, self)
+        nb.add(self.jobs, text="Jobs")
+        nb.add(self.keywords, text="Từ khóa")
+        nb.add(self.watchers, text="Nhóm")
+        nb.add(self.log, text="Nhật ký")
         nb.add(self.jobs, text="Jobs")
         nb.add(self.log, text="Nhật ký")
         paned.add(self.accounts, weight=2)
@@ -131,6 +139,8 @@ class MainWindow:
         self.accounts.refresh(accs)
         self.compose.refresh(accs)
         self.jobs.refresh(self.svc.jobs(), self.labels)
+        self.keywords.refresh()
+        self.watchers.refresh()
         self._update_status()
         self._refresh_due = False
         self._last_refresh = time.monotonic()
