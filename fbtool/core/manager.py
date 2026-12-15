@@ -966,7 +966,8 @@ class Manager:
                     await page.close()
                 except Exception:
                     pass
-    # ------------------------------------------------------------ scheduler
+    # ------------------------------------------------------------- scheduler
+    
     async def _scheduler(self):
         while not self.shutting_down:
             try:
