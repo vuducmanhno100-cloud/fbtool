@@ -416,9 +416,12 @@ GROUP_POST_CONTAINER_SELECTORS = [
 ]
 
 
-async def human_scroll(page: Page, scrolls: int = 5, step_pause: float = 1.5):
+async def human_scroll(page: Page, scrolls: int = 5, step_pause: float = 1.5,
+                       pause_range: tuple[float, float] | None = None):
     """Scroll giống người đọc: random distance + step count, pause ngẫu nhiên,
-    10% xác suất scroll ngược lại (đọc kỹ)."""
+    10% xác suất scroll ngược lại (đọc kỹ).
+    pause_range: nếu cung cấp (lo, hi) giây → dùng random.uniform(lo, hi)
+                 thay vì step_pause..step_pause*2."""
     for _ in range(scrolls):
         dist = random.randint(1200, 2000)
         steps = random.randint(3, 6)
@@ -426,7 +429,10 @@ async def human_scroll(page: Page, scrolls: int = 5, step_pause: float = 1.5):
         for _ in range(steps):
             await page.mouse.wheel(0, step_dist)
             await asyncio.sleep(random.uniform(0.06, 0.18))
-        await asyncio.sleep(random.uniform(step_pause, step_pause * 2))
+        if pause_range:
+            await asyncio.sleep(random.uniform(*pause_range))
+        else:
+            await asyncio.sleep(random.uniform(step_pause, step_pause * 2))
         if random.random() < 0.1:
             await page.mouse.wheel(0, -random.randint(300, 800))
             await asyncio.sleep(random.uniform(1.0, 2.0))
@@ -528,5 +534,130 @@ async def extract_posts_from_feed(page: Page, max_posts: int = 20,
         if len(results) >= max_posts or i >= scrolls:
             break
         await human_scroll(page, scrolls=1, step_pause=step_pause)
+
+    return results
+
+# ══════════════════════════════════════════════════════════════
+# NEWSFEED — parse like / time, extract posts
+# ══════════════════════════════════════════════════════════════
+def parse_like_count(text: str) -> int:
+    """'1.2K'→1200, '500'→500, '1,2K'→1200, '2M'→2000000, '1.234'→1234, '1,234'→1234."""
+    if not text:
+        return 0
+    m = re.search(r'(\d[\d.,]*)\s*([KkMm]?)', text)
+    if not m:
+        return 0
+    num_str = m.group(1)
+    unit = m.group(2).upper()
+    if unit:
+        # 1.2K / 1,2K → 1.2 * 1000
+        num = float(num_str.replace(',', '.'))
+        if unit == 'K':
+            return int(num * 1000)
+        if unit == 'M':
+            return int(num * 1000000)
+    # Không có K/M → dấu . hoặc , là ngăn nghìn (FB VN hiển thị "1.234 lượt thích")
+    digits = re.sub(r'[.,]', '', num_str)
+    return int(digits) if digits.isdigit() else 0
+
+def parse_time_ago(text: str) -> int | None:
+    """Trả số phút ước tính. None = không rõ / quá cũ (skip luôn)."""
+    if not text:
+        return None
+    t = text.lower().strip()
+    if 'vừa xong' in t or 'just now' in t:
+        return 0
+    if 'hôm qua' in t or 'yesterday' in t:
+        return None
+    if re.search(r'thứ\s+\w+|monday|tuesday|wednesday|thursday|friday|saturday|sunday', t):
+        return None
+    m = re.search(r'(\d+)\s*(giây|phút|giờ|ngày|tuần|tháng|năm|second|minute|hour|day|week|month|year)', t)
+    if not m:
+        return None
+    num = int(m.group(1))
+    unit = m.group(2)
+    if unit in ('giây', 'second'):
+        return max(0, num // 60)
+    if unit in ('phút', 'minute'):
+        return num
+    if unit in ('giờ', 'hour'):
+        return num * 60
+    if unit in ('ngày', 'day'):
+        return num * 1440
+    return None  # tuần/tháng/năm → quá cũ
+
+
+async def extract_posts_from_newfeed(page: Page, max_posts: int = 15) -> list[dict]:
+    """Extract posts từ newfeed: post_id, post_url, text, like_count, time_ago_min.
+    Best-effort — selector newfeed có thể khác group feed, cần test thực tế."""
+    results = []
+    seen_ids = set()
+
+    articles = []
+    for sel in GROUP_POST_CONTAINER_SELECTORS:
+        try:
+            loc = page.locator(sel)
+            if await loc.count() > 0:
+                articles = await loc.all()
+                break
+        except Exception:
+            continue
+
+    for art in articles:
+        if len(results) >= max_posts:
+            break
+        try:
+            href = await art.evaluate("""el => {
+                const a = el.querySelector('a[href*="/posts/"], a[href*="permalink"], a[href*="/reel/"]');
+                return a ? a.href : null;
+            }""")
+            if not href:
+                continue
+            m = re.search(r'/(?:posts|permalink|reel)/([0-9a-zA-Z_-]+)', href)
+            if not m:
+                continue
+            post_id = m.group(1)
+            if post_id in seen_ids:
+                continue
+            seen_ids.add(post_id)
+
+            text = await art.evaluate("""el => {
+                const divs = el.querySelectorAll('div[dir="auto"]');
+                let t = '';
+                for (const d of divs) {
+                    t += (d.innerText || '') + ' ';
+                    if (t.length > 1000) break;
+                }
+                return t.trim();
+            }""")
+
+            like_text = await art.evaluate("""el => {
+                const spans = el.querySelectorAll('span[aria-label]');
+                for (const s of spans) {
+                    const label = s.getAttribute('aria-label') || '';
+                    // Chỉ match aria-label CÓ SỐ (tránh nút "Thích" của FB)
+                    if (/\\d/.test(label) && /like|thích|reaction/i.test(label)) return label;
+                }
+                return '';
+            }""")
+
+            time_text = await art.evaluate("""el => {
+                const links = el.querySelectorAll('a[href*="/posts/"], a[href*="permalink"], a[href*="/reel/"]');
+                for (const a of links) {
+                    const text = (a.innerText || '').trim();
+                    if (/phút|giờ|ngày|tuần|tháng|năm|vừa xong|hôm qua|thứ/i.test(text)) return text;
+                }
+                return '';
+            }""")
+
+            results.append({
+                "post_id": post_id,
+                "post_url": href.split("?")[0],
+                "text": text,
+                "like_count": parse_like_count(like_text),
+                "time_ago_min": parse_time_ago(time_text),
+            })
+        except Exception:
+            continue
 
     return results

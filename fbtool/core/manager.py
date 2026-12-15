@@ -40,15 +40,16 @@ class JobCtx:
 @dataclass
 class AccountRuntime:
     acc: str
-    comment_queue: asyncio.Queue
+    comment_queue: asyncio.PriorityQueue          # đổi từ asyncio.Queue → PriorityQueue
     bg_queue: asyncio.Queue
     page_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     in_queue: set = field(default_factory=set)
-    bg_waiting: bool = False      # bg task đang chờ lock → comment worker nhường lượt
-    pending_health: bool = False  # đã có health check trong queue / đang chạy
+    bg_waiting: bool = False
+    pending_health: bool = False
     current: JobCtx | None = None
-    job_task: asyncio.Task | None = None  # job comment đang chạy — hủy riêng được khi [Tạm dừng]
+    job_task: asyncio.Task | None = None
     tasks: list = field(default_factory=list)
+    resting: bool = False                          # đang trong giờ nghỉ 15–20 phút
 
 
 def is_network_error(exc) -> bool:
@@ -65,6 +66,16 @@ def match_keyword(text: str, rules: list[dict]) -> dict | None:
     if not matches:
         return None
     return max(matches, key=lambda r: (r["priority"], len(r["keyword"])))
+
+def is_potential(like_count: int, time_ago_min: int | None) -> bool:
+    """Bài tiềm năng: rate like/phút >= ngưỡng (mặc định 20/5 = 4).
+    Lưu ý: time_ago_min = 0 (bài 'vừa xong') vẫn tính là potential."""
+    if not like_count or time_ago_min is None:
+        return False
+    if time_ago_min > config.get("NEWSFEED_POTENTIAL_WINDOW_MINUTES"):
+        return False
+    threshold = config.get("NEWSFEED_POTENTIAL_LIKES") / config.get("NEWSFEED_POTENTIAL_WINDOW_MINUTES")
+    return (like_count / max(time_ago_min, 1)) >= threshold
 
 class Manager:
     def __init__(self, browser: BrowserManager):
@@ -146,7 +157,7 @@ class Manager:
 
     def _add_runtime(self, acc) -> AccountRuntime:
         rt = AccountRuntime(acc=acc,
-                            comment_queue=asyncio.Queue(maxsize=config.get("COMMENT_QUEUE_MAX")),
+                            comment_queue=asyncio.PriorityQueue(maxsize=config.get("COMMENT_QUEUE_MAX")),
                             bg_queue=asyncio.Queue(maxsize=config.get("BG_QUEUE_MAX")))
         self.rt[acc] = rt
         rt.tasks = [self.spawn(self._comment_worker(rt)), self.spawn(self._bg_worker(rt))]
@@ -298,7 +309,7 @@ class Manager:
     # ------------------------------------------------------------ queue
     def refill(self, acc):
         rt = self.rt.get(acc)
-        if not rt or self.shutting_down or not self.ready.is_set() or self.is_paused(acc):
+        if not rt or self.shutting_down or not self.ready.is_set() or self.is_paused(acc) or rt.resting:
             return
         space = rt.comment_queue.maxsize - rt.comment_queue.qsize()
         if space <= 0:
@@ -308,7 +319,7 @@ class Manager:
                 break
             if row["id"] in rt.in_queue:
                 continue
-            rt.comment_queue.put_nowait(row["id"])
+            rt.comment_queue.put_nowait((-row["priority"], row["id"]))  # heap sort: priority cao → pop trước
             rt.in_queue.add(row["id"])
             space -= 1
 
@@ -408,50 +419,190 @@ class Manager:
     async def _comment_worker(self, rt: AccountRuntime):
         acc = rt.acc
         await self.ready.wait()
+
+        session_end = None
+        rest_until = None
+        next_comment_time = 0.0
+        scan_enabled = config.get("NEWSFEED_ENABLED")
+
         while not self.shutting_down and acc in self.rt:
-            job_id = await rt.comment_queue.get()
-            rt.in_queue.discard(job_id)
-            ran = False
-            try:
+            now = time.monotonic()
+            now_dt = datetime.now()
+
+            # ── Đang nghỉ giữa 2 session ──
+            if rest_until and now_dt < rest_until:
+                await asyncio.sleep(5)
+                continue
+            if rest_until and now_dt >= rest_until:
+                rest_until = None
+                rt.resting = False
+                ev.info("auto", "hết giờ nghỉ, tiếp tục session", account=acc)
+                self.refill(acc)
+
+            # ── Bắt đầu session nếu chưa có ──
+            if scan_enabled and session_end is None and not rt.resting:
+                duration = random.uniform(*config.get("NEWSFEED_SESSION_MINUTES_RANGE")) * 60
+                session_end = now + duration
+                ev.info("auto", f"bắt đầu session newfeed {duration/60:.1f} phút", account=acc)
+
+            # ── Hết session → nghỉ + clear queue ──
+            if session_end is not None and now >= session_end:
+                rest_min = random.uniform(*config.get("NEWSFEED_REST_MINUTES_RANGE"))
+                rest_until = datetime.now() + timedelta(minutes=rest_min)
+                session_end = None
+                rt.resting = True
+                while not rt.comment_queue.empty():
+                    rt.comment_queue.get_nowait()
+                rt.in_queue.clear()
+                ev.info("auto", f"nghỉ {rest_min:.1f} phút (queue đã clear, browser sẽ tự đóng sau 3 phút)",
+                        account=acc)
+                continue
+
+            # ── Đủ delay giữa 2 comment chưa? ──
+            can_comment = now >= next_comment_time
+
+            # ── Pop job (chỉ khi đủ delay + không bị pause/block) ──
+            job_id = None
+            if can_comment and not rt.resting and not self.is_paused(acc) and not self.is_blocked(acc):
+                try:
+                    _neg_prio, job_id = rt.comment_queue.get_nowait()
+                    rt.in_queue.discard(job_id)
+                except asyncio.QueueEmpty:
+                    pass
+
+            if job_id is not None:
                 job = db.get_job(job_id)
                 if not job or job["status"] != "queued":
+                    self.refill(acc)
                     continue
-                nb = db.parse(job["not_before"])
-                if nb and nb > datetime.now():
-                    continue  # refill sẽ đưa vào lại khi tới giờ
                 if self.is_blocked(acc):
                     db.cancel_job(job_id, "account_blocked")
+                    self.refill(acc)
                     continue
+
+                # Check 6h — bài quá cũ thì fail, pop tiếp
+                if job.get("post_time"):
+                    pt = db.parse(job["post_time"])
+                    if pt:
+                        age_h = (now_dt - pt).total_seconds() / 3600
+                        if age_h >= config.get("NEWSFEED_MAX_AGE_HOURS"):
+                            db.update_job(job_id, status="failed", error=f"post_expired: {age_h:.1f}h",
+                                          finished_at=db.now())
+                            ev.info("job", f"bỏ qua bài quá {age_h:.1f}h (>= {config.get('NEWSFEED_MAX_AGE_HOURS')}h)",
+                                    account=acc, job_id=job_id)
+                            self.refill(acc)
+                            continue
+
                 while rt.bg_waiting and not self.shutting_down:
                     await asyncio.sleep(0.5)
                 async with rt.page_lock:
                     if self.shutting_down or acc not in self.rt:
                         break
                     if self.is_paused(acc):
-                        continue  # job vẫn queued, [Tiếp tục] sẽ đưa lại vào hàng
+                        # put lại queue (PriorityQueue cần tuple)
+                        prio = db.get_job(job_id)["priority"] or 0
+                        rt.comment_queue.put_nowait((-prio, job_id))
+                        rt.in_queue.add(job_id)
+                        continue
                     await self.ensure_fresh_health(acc)
                     if self.is_blocked(acc):
                         db.cancel_job(job_id, "account_blocked")
                     elif db.get_job(job_id)["status"] == "queued":
-                        ran = True
                         rt.job_task = asyncio.create_task(self._run_comment_job(rt, job_id))
                         try:
-                            await asyncio.wait({rt.job_task})  # job bị hủy riêng (người dùng mở trình duyệt) không dừng worker
+                            await asyncio.wait({rt.job_task})
                         except asyncio.CancelledError:
                             rt.job_task.cancel()
                             raise
                         finally:
                             rt.job_task = None
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                ev.error("system", f"comment_worker lỗi không mong muốn: {e}", account=acc, job_id=job_id)
-            finally:
+                # Delay ngẫu nhiên 400–600s trước comment tiếp theo
+                lo, hi = config.get("AUTO_COMMENT_INTERVAL_RANGE")
+                next_comment_time = time.monotonic() + random.uniform(lo, hi)
                 self.refill(acc)
-            if ran:
-                lo, hi = config.get("MIN_DELAY_BETWEEN_JOBS_RANGE")
-                await asyncio.sleep(random.uniform(lo, hi))
+                continue
 
+            # ── Không comment → scroll newfeed nếu đang trong session ──
+            if (scan_enabled and session_end is not None and not self.is_paused(acc)
+                    and not self.is_blocked(acc) and not rt.resting):
+                await self._scan_newfeed_chunk(rt)
+            else:
+                await asyncio.sleep(1)
+
+    async def _scan_newfeed_chunk(self, rt: AccountRuntime):
+        """Mở newfeed, scroll 1-2 lần, extract posts, tạo job cho bài match (atomic claim URL)."""
+        acc = rt.acc
+        async with rt.page_lock:
+            if self.shutting_down or acc not in self.rt:
+                return
+            if self.is_paused(acc) or self.is_blocked(acc) or rt.resting:
+                return
+            page = await self.browser.new_page(acc)
+            try:
+                await fb.goto(page, "https://www.facebook.com/")
+                await asyncio.sleep(2)
+                kind = fb.url_kind(page.url)
+                if kind:
+                    ev.warn("auto", f"newfeed redirect {kind}", account=acc)
+                    return
+
+                await fb.human_scroll(page, scrolls=random.randint(1, 2),
+                                      pause_range=config.get("NEWSFEED_PAUSE_BETWEEN_POSTS_RANGE"))
+                posts = await fb.extract_posts_from_newfeed(page, max_posts=15)
+                rules = db.list_keywords(only_enabled=True)
+                if not rules:
+                    return
+
+                created = 0
+                for post in posts:
+                    time_ago = post.get("time_ago_min")
+                    if time_ago is None or time_ago >= config.get("NEWSFEED_MAX_AGE_HOURS") * 60:
+                        continue  # quá 6h hoặc không rõ thời gian
+                    rule = match_keyword(post["text"], rules)
+                    if not rule:
+                        continue
+
+                    like_count = post.get("like_count", 0)
+                    is_pot = is_potential(like_count, time_ago)
+                    if like_count < config.get("NEWSFEED_MIN_LIKES") and not is_pot:
+                        continue
+
+                    # Atomic claim — 2 acc chạy cùng lúc chỉ 1 acc thắng
+                    if not db.mark_url_commented(post["post_url"], acc):
+                        continue
+
+                    if is_pot:
+                        priority = config.get("NEWSFEED_POTENTIAL_PRIORITY") + like_count
+                    else:
+                        priority = like_count * config.get("NEWSFEED_NORMAL_PRIORITY_SCALE")
+
+                    post_time = db.ts(datetime.now() - timedelta(minutes=time_ago))
+                    try:
+                        job_id = db.create_job(
+                            acc, post["post_url"], rule["comment_text"],
+                            priority=priority, like_count=like_count, time_ago_min=time_ago,
+                            post_time=post_time, is_potential=is_pot, source="newfeed",
+                        )
+                        db.update_commented_url_job(post["post_url"], job_id)
+                    except Exception:
+                        db.unmark_url(post["post_url"])  # rollback claim
+                        raise
+                    created += 1
+                    ev.info("auto",
+                            f"khớp '{rule['keyword']}' → job #{job_id} "
+                            f"(like={like_count}, {time_ago}min, "
+                            f"{'POTENTIAL' if is_pot else 'normal'})",
+                            account=acc, job_id=job_id)
+
+                if created:
+                    self.refill(acc)
+            except Exception as e:
+                ev.error("auto", f"scan newfeed lỗi: {e}", account=acc)
+            finally:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
     async def _bg_worker(self, rt: AccountRuntime):
         acc = rt.acc
         await self.ready.wait()
@@ -886,3 +1037,7 @@ class Manager:
         if removed or n["jobs"] or n["events"]:
             ev.log.info(f"[system] dọn dữ liệu quá {hours} giờ: {n['jobs']} job, {n['checks']} lượt kiểm tra, "
                         f"{n['events']} nhật ký, {removed} ảnh")
+                # (sau khi db.prune(hours) và log)
+        n2 = db.cleanup_commented_urls(config.get("SEEN_POSTS_RETENTION_DAYS"))
+        if n2:
+            ev.log.info(f"[system] dọn commented_urls quá {config.get('SEEN_POSTS_RETENTION_DAYS')} ngày: {n2}")

@@ -82,6 +82,18 @@ DEFAULTS = {
     "GROUP_SCAN_MAX_POSTS_PER_SCAN": 20,
     "GROUP_SCAN_STEP_PAUSE_SECONDS": 1.5,
     "SEEN_POSTS_RETENTION_DAYS": 60,
+# ── NEWSFEED AUTO COMMENT ─────────────────────────────────
+    "NEWSFEED_ENABLED": True,
+    "NEWSFEED_SESSION_MINUTES_RANGE": (50, 70),      # 50:00.000 – 70:00.000
+    "NEWSFEED_REST_MINUTES_RANGE": (15, 20),         # 15:00.000 – 20:00.000
+    "NEWSFEED_PAUSE_BETWEEN_POSTS_RANGE": (2, 5),    # giây, pause nhỏ giữa các bài
+    "NEWSFEED_MAX_AGE_HOURS": 6,                     # bỏ qua bài > 6h
+    "NEWSFEED_MIN_LIKES": 50,                        # ngưỡng like tối thiểu (normal)
+    "NEWSFEED_POTENTIAL_LIKES": 20,                  # potential: >= 20 like
+    "NEWSFEED_POTENTIAL_WINDOW_MINUTES": 5,          # ... trong <= 5 phút
+    "NEWSFEED_POTENTIAL_PRIORITY": 2_000_000.0,      # potential luôn > normal (normal = like×1.0, max like << 2M)
+    "NEWSFEED_NORMAL_PRIORITY_SCALE": 1.0,
+    "MANUAL_JOB_PRIORITY": 3_000_000.0,              # manual luôn > potential
     "DATA_RETENTION_HOURS": 24,      # xóa job đã xong, nhật ký, lịch sử kiểm tra, ảnh quá N giờ (dọn mỗi giờ)
 
     "AUTO_UPDATE": True,

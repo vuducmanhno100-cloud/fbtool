@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from .. import config
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -132,6 +132,41 @@ MIGRATIONS: dict[int, str] = {
             ON seen_posts(group_url, first_seen_at);
     """,
 }
+MIGRATIONS[5] = """
+    ALTER TABLE jobs ADD COLUMN priority REAL NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN like_count INTEGER;
+    ALTER TABLE jobs ADD COLUMN time_ago_min INTEGER;
+    ALTER TABLE jobs ADD COLUMN post_time TIMESTAMP;
+    ALTER TABLE jobs ADD COLUMN is_potential INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';
+    CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(account, status, priority DESC, created_at);
+
+    CREATE TABLE IF NOT EXISTS commented_urls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        post_url TEXT NOT NULL,
+        account TEXT NOT NULL,
+        job_id INTEGER,
+        commented_at TIMESTAMP NOT NULL,
+        UNIQUE(post_url, account)
+    );
+    CREATE INDEX IF NOT EXISTS idx_commented_urls_account ON commented_urls(account, post_url);
+"""
+# MIGRATIONS[5] đã tạo commented_urls với UNIQUE(post_url, account) → 2 acc vẫn comment
+# trùng được. Migration 6 rebuild bảng với UNIQUE(post_url) + giữ dữ liệu cũ (nếu có).
+MIGRATIONS[6] = """
+    CREATE TABLE IF NOT EXISTS commented_urls_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        post_url TEXT NOT NULL UNIQUE,
+        account TEXT NOT NULL,
+        job_id INTEGER,
+        commented_at TIMESTAMP NOT NULL
+    );
+    INSERT OR IGNORE INTO commented_urls_new (post_url, account, job_id, commented_at)
+        SELECT post_url, account, job_id, commented_at FROM commented_urls;
+    DROP TABLE commented_urls;
+    ALTER TABLE commented_urls_new RENAME TO commented_urls;
+    CREATE INDEX IF NOT EXISTS idx_commented_urls_account ON commented_urls(account, post_url);
+"""
 
 _conn: sqlite3.Connection | None = None
 _lock = threading.RLock()
@@ -278,11 +313,18 @@ def meta_set(key, value):
       (key, value))
 
 
-def create_job(account, post_url, comment_text, not_before=None) -> int:
-    return x("INSERT INTO jobs(account,post_url,comment_text,status,not_before,created_at) "
-             "VALUES(?,?,?,'queued',?,?)",
-             (account, post_url, comment_text, not_before, now()))
-
+def create_job(account, post_url, comment_text, not_before=None, priority=None,
+               like_count=None, time_ago_min=None, post_time=None, is_potential=False,
+               source="manual") -> int:
+    """priority=None → tự tính theo source: manual=MANUAL_JOB_PRIORITY, còn lại=0.
+    Truyền priority rõ ràng (vd newfeed scan) thì dùng giá trị đó."""
+    if priority is None:
+        priority = config.get("MANUAL_JOB_PRIORITY") if source == "manual" else 0
+    return x("""INSERT INTO jobs(account,post_url,comment_text,status,not_before,created_at,
+                priority,like_count,time_ago_min,post_time,is_potential,source)
+                VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+             (account, post_url, comment_text, not_before, now(), priority,
+              like_count, time_ago_min, post_time, 1 if is_potential else 0, source))
 def get_job(job_id):
     return q1("SELECT * FROM jobs WHERE id=?", (job_id,))
 
@@ -319,10 +361,10 @@ def count_queued(account=None) -> int:
 
 
 def queued_ready(account, limit):
-    return q("""SELECT id FROM jobs WHERE account=? AND status='queued'
-                AND (not_before IS NULL OR not_before <= ?) ORDER BY created_at, id LIMIT ?""",
+    return q("""SELECT id, priority FROM jobs WHERE account=? AND status='queued'
+                AND (not_before IS NULL OR not_before <= ?)
+                ORDER BY priority DESC, created_at, id LIMIT ?""",
              (account, now(), limit))
-
 
 def list_jobs(limit=100, account=None, status=None):
     sql, p = "SELECT * FROM jobs WHERE 1=1", []
@@ -601,3 +643,26 @@ def next_scheduled_time(account) -> datetime | None:
               FROM jobs WHERE account=? AND status IN ('queued','running','done')
               AND created_at > ?""", (account, since))
     return parse(r["t"]) if r and r["t"] else None
+def mark_url_commented(post_url, account, job_id=None) -> bool:
+    """Atomic: True nếu acc này 'chiếm' URL thành công, False nếu acc khác đã chiếm trước.
+    Dùng UNIQUE(post_url) + INSERT OR IGNORE → 2 acc chạy cùng lúc chỉ 1 acc thắng."""
+    with _lock:
+        cur = _c().execute(
+            "INSERT OR IGNORE INTO commented_urls(post_url, account, job_id, commented_at) VALUES(?,?,?,?)",
+            (post_url, account, job_id, now()))
+        return cur.rowcount > 0
+
+
+def update_commented_url_job(post_url, job_id):
+    """Cập nhật job_id sau khi create_job thành công."""
+    x("UPDATE commented_urls SET job_id=? WHERE post_url=?", (job_id, post_url))
+
+
+def unmark_url(post_url):
+    """Rollback mark nếu create_job thất bại (tránh URL bị 'chiếm' vô ích)."""
+    x("DELETE FROM commented_urls WHERE post_url=?", (post_url,))
+
+
+def cleanup_commented_urls(days=60):
+    cutoff = ts(datetime.now() - timedelta(days=days))
+    return x("DELETE FROM commented_urls WHERE commented_at < ?", (cutoff,))
