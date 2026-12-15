@@ -215,6 +215,8 @@ class KeywordsView(ttk.Frame):
         iid = self.tree.identify_row(e.y)
         if not iid:
             return
+        if self._editing:
+            self._cancel_edit()
         self.tree.selection_set(iid)
         # rebuild menu theo context (new_ row không có Sửa/Bật/Xóa hợp lệ)
         self.menu.delete(0, "end")

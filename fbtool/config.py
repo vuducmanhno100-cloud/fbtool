@@ -46,8 +46,8 @@ def ensure_dirs():
 DEFAULTS = {
     "CLOSE_TO_TRAY": True,  # bấm X: thu xuống khay hệ thống, tool vẫn chạy job
 
-    "MIN_DELAY_BETWEEN_JOBS": 60,
-    "STEP_DELAY_SECONDS": 5,
+    "MIN_DELAY_BETWEEN_JOBS_RANGE": (40, 60),
+    "STEP_DELAY_RANGE": (4.0, 8.0),
     "ELEMENT_TIMEOUT_SECONDS": 20,
     "PAGE_LOAD_TIMEOUT_SECONDS": 45,
     # Kiểm tra comment ngẫu nhiên: sau VERIFY_AFTER_MINUTES phút comment vào danh sách để acc khác bốc kiểm tra;
@@ -73,7 +73,7 @@ DEFAULTS = {
     "CROSS_CHECK_ENABLED": True,
     "CROSS_CHECK_INTERVAL_MINUTES": 1440,
 # ── AUTO COMMENT ──────────────────────────────────────────────
-    "AUTO_COMMENT_INTERVAL_SECONDS": 600,
+    "AUTO_COMMENT_INTERVAL_RANGE": (400, 600),
     "AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY": 50,
     "AUTO_COMMENT_MAX_PER_GROUP_PER_DAY": 5,
     "GROUP_SCAN_INTERVAL_MINUTES": 30,

@@ -142,18 +142,22 @@ class DBClosed(RuntimeError):
 
 
 def now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def ts(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
 def parse(s: str | None) -> datetime | None:
-    try:
-        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S") if s else None
-    except ValueError:
+    if not s:
         return None
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def _apply_schema(conn: sqlite3.Connection):
@@ -592,9 +596,8 @@ def count_comments_today_group(group_url) -> int:
 
 
 def next_scheduled_time(account) -> datetime | None:
-    """Thời điểm job gần nhất đã schedule/chạy của acc (hôm nay).
-    Dùng để tính not_before cho auto-comment — đảm bảo cách nhau >= interval."""
+    since = ts(datetime.now() - timedelta(hours=24))
     r = q1("""SELECT MAX(COALESCE(not_before, finished_at, started_at)) t
               FROM jobs WHERE account=? AND status IN ('queued','running','done')
-              AND DATE(created_at) = DATE('now','localtime')""", (account,))
+              AND created_at > ?""", (account, since))
     return parse(r["t"]) if r and r["t"] else None

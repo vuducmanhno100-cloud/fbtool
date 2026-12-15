@@ -94,7 +94,8 @@ class Manager:
         self._timers.add(handle)
 
     async def step_pause(self):
-        await asyncio.sleep(config.get("STEP_DELAY_SECONDS"))
+        lo, hi = config.get("STEP_DELAY_RANGE")
+        await asyncio.sleep(random.uniform(lo, hi))
 
     def is_busy(self) -> bool:
         return any(rt.page_lock.locked() for rt in self.rt.values()) or db.count_queued() > 0
@@ -408,7 +409,8 @@ class Manager:
             finally:
                 self.refill(acc)
             if ran:
-                await asyncio.sleep(config.get("MIN_DELAY_BETWEEN_JOBS"))
+                lo, hi = config.get("MIN_DELAY_BETWEEN_JOBS_RANGE")
+                await asyncio.sleep(random.uniform(lo, hi))
 
     async def _bg_worker(self, rt: AccountRuntime):
         acc = rt.acc
@@ -499,12 +501,12 @@ class Manager:
                 return
             await box.click()
             await self._job_step(ctx, "c. click comment box")
-            if not await fb.paste_comment(page, box, text):
-                shot = await fb.screenshot(page, f"{acc}_job{job_id}_paste")
-                self._finish(job_id, "failed", "paste_failed: nội dung trong ô không khớp (thiếu hoặc bị nhân đôi) "
-                                               "— đã xóa ô, chưa gửi", shot)
+            if not await fb.type_comment(page, box, text):
+                shot = await fb.screenshot(page, f"{acc}_job{job_id}_type")
+                self._finish(job_id, "failed", "type_failed: nội dung trong ô không khớp "
+                                               "(thiếu hoặc bị nhân đôi) — đã xóa ô, chưa gửi", shot)
                 return
-            await self._job_step(ctx, "d. paste comment")
+            await self._job_step(ctx, "d. type comment")
 
             # Từ đây trở đi KHÔNG tự gửi lại: đã bấm Enter thì kết quả chỉ là done/uncertain.
             captured: dict = {}
@@ -626,7 +628,7 @@ class Manager:
     # ══════════════════════════════════════════════════════════════
     async def _run_group_scan(self, acc, watcher_id):
         """Scan group feed, extract posts, match keyword, tạo comment job
-        với not_before = 10 phút sau job gần nhất của acc. Chạy dưới page_lock[acc]."""
+        với not_before random 400–600s sau job gần nhất của acc. Chạy dưới page_lock[acc]."""
         w = db.get_watcher(watcher_id)
         if not w or not w["enabled"]:
             return
@@ -636,8 +638,9 @@ class Manager:
         db.update_watcher(watcher_id,
                           next_scan_at=db.ts(datetime.now() + timedelta(minutes=interval_min)))
 
-        page = await self.browser.new_page(acc)
+        page = None
         try:
+            page = await self.browser.new_page(acc)
             await fb.goto(page, w["group_url"])
             await self.step_pause()
 
@@ -660,7 +663,7 @@ class Manager:
             )
 
             rules = db.list_keywords(only_enabled=True)
-            interval_s = config.get("AUTO_COMMENT_INTERVAL_SECONDS")
+            interval_lo, interval_hi = config.get("AUTO_COMMENT_INTERVAL_RANGE")
             limit_acc = config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY")
             limit_grp = config.get("AUTO_COMMENT_MAX_PER_GROUP_PER_DAY") or 0
 
@@ -693,7 +696,8 @@ class Manager:
                             account=acc)
                     continue
 
-                # not_before: 10 phút sau job gần nhất HOẶC now+10 phút
+                # MỚI: interval random riêng cho từng job (400–600s, có mili giây)
+                interval_s = random.uniform(interval_lo, interval_hi)
                 earliest = datetime.now() + timedelta(seconds=interval_s)
                 last = db.next_scheduled_time(acc)
                 if last:
@@ -708,7 +712,7 @@ class Manager:
                                     job_id=job_id, status="comment_scheduled")
                 job_count += 1
                 ev.info("auto",
-                        f"khớp '{rule['keyword']}' → job #{job_id} (chạy {earliest:%H:%M})",
+                        f"khớp '{rule['keyword']}' → job #{job_id} (chạy {earliest:%H:%M:%S})",
                         account=acc, job_id=job_id)
 
             db.update_watcher(
@@ -719,11 +723,21 @@ class Manager:
             )
             ev.info("auto", f"scan {w['group_url']}: {new_count} mới, {matched} khớp, "
                             f"{job_count} job, {skipped_limit} skip limit", account=acc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            ev.error("auto", f"scan lỗi: {e}", account=acc)
+            db.update_watcher(
+                watcher_id,
+                next_scan_at=db.ts(datetime.now() + timedelta(minutes=5)),
+                last_scan_result=f"error: {e}"[:200],
+            )
         finally:
-            try:
-                await page.close()
-            except Exception:
-                pass
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
     # ------------------------------------------------------------ scheduler
     async def _scheduler(self):
         while not self.shutting_down:
@@ -739,7 +753,7 @@ class Manager:
                     nxt = db.parse(db.get_acc(acc)["next_check_at"])
                     if not nxt or now >= nxt:
                         self.push_health(acc, "scheduled")
-                                # Group scan — mỗi watcher đến hạn
+                # Group scan — mỗi watcher đến hạn
                 for w in db.due_watchers():
                     acc = w["account"]
                     if not self.acc_active(acc):

@@ -57,9 +57,13 @@ def set_icon(win):
 def ago(ts: str | None) -> str:
     if not ts:
         return "—"
-    try:
-        d = (datetime.now() - datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")).total_seconds() / 60
-    except ValueError:
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            d = (datetime.now() - datetime.strptime(ts, fmt)).total_seconds() / 60
+            break
+        except ValueError:
+            continue
+    else:
         return ts
     if d < 0:
         m = -d

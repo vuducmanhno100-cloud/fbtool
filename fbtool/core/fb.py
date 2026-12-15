@@ -207,26 +207,32 @@ def _matches(got: str, want: str) -> bool:
     return bool(want) and got.count(want) == 1 and len(got) <= len(want) + 10
 
 
-async def paste_comment(page: Page, box, text: str) -> bool:
-    """Dán nội dung vào ô comment; thử sự kiện paste trước, không được thì gõ phím.
-    Chỉ trả True khi ô nhập khớp nội dung — False thì ô đã được xóa sạch, KHÔNG được bấm gửi."""
+async def type_comment(page: Page, box, text: str) -> bool:
+    """Gõ từng ký tự giống người: delay random 80-200ms + pause giữa từ/câu."""
     want = normalize(text)
     lines = text.split("\n")
-    for method in ("paste", "type"):
-        if await _box_text(box):
-            await _clear_box(page, box)
-        if method == "paste":
-            if not await page.evaluate(_PASTE_JS, text):
-                continue
-        else:
-            for i, line in enumerate(lines):
-                if line:
-                    await page.keyboard.type(line, delay=15)
-                if i < len(lines) - 1:
-                    await page.keyboard.press("Shift+Enter")  # xuống dòng, không gửi
-        await asyncio.sleep(0.8)
-        if _matches(await _box_text(box), want):
-            return True
+    for i, line in enumerate(lines):
+        # random pause trước khi bắt đầu dòng (như đang nghĩ)
+        await asyncio.sleep(random.uniform(0.3, 1.0))
+        words = line.split(" ")
+        for wi, word in enumerate(words):
+            # gõ từng ký tự
+            for ch in word:
+                await page.keyboard.type(ch)
+                await asyncio.sleep(random.uniform(0.08, 0.20))
+            # pause giữa các từ
+            if wi < len(words) - 1:
+                await page.keyboard.type(" ")
+                await asyncio.sleep(random.uniform(0.15, 0.40))
+            # pause sau dấu câu
+            if word and word[-1] in ".,!?;:":
+                await asyncio.sleep(random.uniform(0.4, 1.2))
+        if i < len(lines) - 1:
+            await page.keyboard.press("Shift+Enter")
+    # verify
+    await asyncio.sleep(0.5)
+    if _matches(await _box_text(box), want):
+        return True
     await _clear_box(page, box)
     return False
 
@@ -408,9 +414,26 @@ async def human_scroll(page: Page, scrolls: int = 5, step_pause: float = 1.5):
             await asyncio.sleep(random.uniform(1.0, 2.0))
 
 
+async def _try_expand_see_more(art) -> bool:
+    for label in ("Xem thêm", "See more"):
+        try:
+            # chỉ tìm trong khối nội dung bài đăng (không nhầm comment)
+            body = art.locator('div[data-ad-preview="message"]').first
+            if await body.count() == 0:
+                body = art  # fallback
+            btn = body.get_by_text(label, exact=True)
+            if await btn.count() > 0:
+                await btn.first.click(timeout=2000)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def extract_posts_from_feed(page: Page, max_posts: int = 20,
                                   scrolls: int = 5, step_pause: float = 1.5) -> list[dict]:
     """Scroll group feed, extract list {post_id, post_url, text}.
+    Tự động click 'Xem thêm'/'See more' nếu bài bị cắt để đọc text đầy đủ.
     Best-effort — selector có thể gãy khi FB đổi UI."""
     seen_ids = set()
     results = []
@@ -445,6 +468,7 @@ async def extract_posts_from_feed(page: Page, max_posts: int = 20,
                     continue
                 seen_ids.add(post_id)
 
+                # Extract text lần đầu (chỉ lấy ~500 chars để nhanh)
                 text = await art.evaluate("""el => {
                     const divs = el.querySelectorAll('div[dir="auto"]');
                     let t = '';
@@ -454,6 +478,24 @@ async def extract_posts_from_feed(page: Page, max_posts: int = 20,
                     }
                     return t.trim();
                 }""")
+
+                # MỚI: nếu text ngắn (< 600 chars) → có thể bị cắt bởi "Xem thêm"
+                # → click để đọc đầy đủ. KHÔNG dùng step_pause (4–8s) — chỉ sleep ngắn cho DOM update.
+                if text and len(text) < 600:
+                    if await _try_expand_see_more(art):
+                        await asyncio.sleep(random.uniform(0.5, 1.5))
+                        text2 = await art.evaluate("""el => {
+                            const divs = el.querySelectorAll('div[dir="auto"]');
+                            let t = '';
+                            for (const d of divs) {
+                                t += (d.innerText || '') + ' ';
+                                if (t.length > 3000) break;
+                            }
+                            return t.trim();
+                        }""")
+                        if text2 and len(text2) > len(text):
+                            text = text2
+
                 if not text:
                     continue
 
