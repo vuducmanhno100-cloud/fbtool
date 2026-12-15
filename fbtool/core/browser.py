@@ -64,6 +64,7 @@ class BrowserManager:
         self._start_locks: dict[str, asyncio.Lock] = {}
         self._leased: dict[str, set[Page]] = {}   # tab đang được job / check sử dụng
         self._last_used: dict[str, float] = {}
+        self._bring_tasks: set[asyncio.Task] = set()
         self.ready = False  # True khi đã có binary Camoufox
 
     @staticmethod
@@ -142,18 +143,51 @@ class BrowserManager:
 
     async def new_page(self, acc: str) -> Page:
         """Dùng lại tab đang rảnh (vd tab trống có sẵn khi mở trình duyệt) thay vì mở thêm cửa sổ.
-        Tab được trả lại khi caller page.close()."""
+        Tab được trả lại khi caller page.close().
+
+        Luôn giữ lại 1 tab trống: Firefox/Camoufox thoát cả trình duyệt khi cửa sổ/tab cuối cùng bị đóng.
+        Nếu caller đóng tab duy nhất thì browser sẽ chết giữa lúc job / health check / newfeed session
+        đang chạy (và bị log nhầm là "bị tắt tay hoặc crash")."""
         ctx = self._contexts.get(acc) or await self.start_account(acc)
         leased = self._leased.setdefault(acc, set())
         page = next((p for p in ctx.pages if p not in leased and not p.is_closed()), None) or await ctx.new_page()
+        # Trước khi cho thuê tab này, bảo đảm còn ít nhất 1 tab khác chưa dùng để giữ trình duyệt sống.
+        if not any(p is not page and p not in leased and not p.is_closed() for p in ctx.pages):
+            await ctx.new_page()
         leased.add(page)
 
         def release(p):
             leased.discard(p)
             self._touch(acc)
+            # Tab giữ chỗ vừa lộ ra sau khi tab làm việc đóng → đưa tab làm việc còn lại lên trước,
+            # để tab trống luôn nằm ở nền (nếu acc đang giữ tab newfeed chạy suốt session chẳng hạn).
+            try:
+                if self._contexts.get(acc) is not None:
+                    other = next((q for q in leased if not q.is_closed()), None)
+                    if other is not None:
+                        self._bring_front_soon(other)
+            except Exception:
+                pass
         page.once("close", release)
+        # ctx.new_page() có thể vừa kích hoạt tab giữ chỗ; đưa tab làm việc lên trước
+        # để tab trống chạy nền, không chiếm màn hình.
+        await self._bring_front(page)
         self._touch(acc)
         return page
+
+    async def _bring_front(self, page: Page):
+        try:
+            await page.bring_to_front()
+        except Exception:
+            pass
+
+    def _bring_front_soon(self, page: Page):
+        try:
+            task = asyncio.get_running_loop().create_task(self._bring_front(page))
+        except RuntimeError:
+            return
+        self._bring_tasks.add(task)
+        task.add_done_callback(self._bring_tasks.discard)
 
     async def cookies(self, acc: str):
         ctx = self._contexts.get(acc)

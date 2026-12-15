@@ -62,6 +62,7 @@ class FakeBrowser:
 for a in ("acc1","acc2","acc3"): os.makedirs(os.path.join(config.PROFILES_DIR, a), exist_ok=True)
 config._cfg["STEP_DELAY_RANGE"]=(0, 0); config._cfg["MIN_DELAY_BETWEEN_JOBS_RANGE"]=(0, 0)
 config._cfg["RETRY_DELAY_SECONDS"]=0
+config._cfg["AUTO_COMMENT_INTERVAL_RANGE"]=(0, 0)   # test chờ job chạy ngay
 
 from fbtool.core import health as hc, manager as worker
 async def nosleep(*a, **k): return None
@@ -147,7 +148,10 @@ async def test_health_and_jobs():
     async def slow_goto(p, u): await gate.wait()
     worker.fb.goto = slow_goto
     jid3 = db.create_job("acc2", "https://www.facebook.com/p/3", "def"); m.refill("acc2")
-    await asyncio.sleep(0.2); assert db.get_job(jid3)["status"]=="running"
+    for _ in range(50):
+        await asyncio.sleep(0.05)
+        if db.get_job(jid3)["status"] == "running": break
+    assert db.get_job(jid3)["status"]=="running"
     config._cfg["SHUTDOWN_TIMEOUT"]=0.3
     await m.remove_account("acc2")
     assert db.get_job(jid3)["status"]=="failed", db.get_job(jid3)

@@ -6,7 +6,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["test_core.py", "test_check.py", "test_service.py", "test_browser_reels.py", "test_browser_window.py"]
+TESTS = ["test_core.py", "test_check.py", "test_service.py", "test_browser_reels.py",
+         "test_browser_window.py", "test_autoscroll_keywords.py"]
 
 
 def main() -> int:

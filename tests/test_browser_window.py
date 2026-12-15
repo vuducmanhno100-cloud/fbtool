@@ -47,6 +47,7 @@ for a in ("acc1", "acc2"):
     os.makedirs(os.path.join(config.PROFILES_DIR, a), exist_ok=True)
 config.update_account("acc2", {})
 config._cfg["STEP_DELAY_RANGE"] = (0, 0); config._cfg["MIN_DELAY_BETWEEN_JOBS_RANGE"] = (0, 0)
+config._cfg["AUTO_COMMENT_INTERVAL_RANGE"] = (0, 0)   # test chờ job chạy ngay
 
 class Page:
     url = "https://www.facebook.com/groups/1/posts/2"

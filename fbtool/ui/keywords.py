@@ -42,14 +42,27 @@ class KeywordsView(ttk.Frame):
 
     # ------------------------------------------------------------ dữ liệu
     def refresh(self):
+        # Vòng làm mới của MainWindow chạy ~2 giây/lần. Nếu đang sửa trực tiếp mà xóa/insert lại
+        # Treeview thì dòng đang nhập (nhất là dòng "new_N" chưa lưu) biến mất => không thêm được từ khóa.
+        if self._editing:
+            return
         self.rows = self.svc.keywords()
-        self.tree.delete(*self.tree.get_children())
-        for k in self.rows:
-            self.tree.insert(
-                "", "end", iid=str(k["id"]),
-                values=(k["keyword"], k["comment_text"].replace("\n", " "),
-                        k["priority"], "✓" if k["enabled"] else ""),
-            )
+        wanted = {str(k["id"]) for k in self.rows}
+        # Xóa row đã lưu không còn trong DB, nhưng giữ các row "new_N" người dùng đang nhập dở.
+        for iid in self.tree.get_children():
+            if not iid.startswith("new_") and iid not in wanted:
+                self.tree.delete(iid)
+        for idx, k in enumerate(self.rows):
+            iid = str(k["id"])
+            values = (k["keyword"], k["comment_text"].replace("\n", " "),
+                      k["priority"], "✓" if k["enabled"] else "")
+            if self.tree.exists(iid):
+                if tuple(self.tree.item(iid, "values")) != tuple(str(v) for v in values):
+                    self.tree.item(iid, values=values)
+                if self.tree.index(iid) != idx:
+                    self.tree.move(iid, "", idx)
+            else:
+                self.tree.insert("", idx, iid=iid, values=values)
 
     def _selected(self):
         sel = self.tree.selection()
@@ -116,6 +129,8 @@ class KeywordsView(ttk.Frame):
         new = self._entry.get().strip()
         iid, col = self._edit_iid, self._edit_col
         self._destroy_entry()
+        if not self.tree.exists(iid):
+            return
 
         # ── NEW ROW (iid = "new_N") ──
         if iid.startswith("new_"):
@@ -137,9 +152,15 @@ class KeywordsView(ttk.Frame):
                 pri_int = int(pri)
             except (ValueError, TypeError):
                 pri_int = 0
+
+            def saved(_r, row_iid=iid):
+                if self.tree.exists(row_iid):
+                    self.tree.delete(row_iid)
+                self.refresh()
+
             self.app.runner.run(
                 self.svc.save_keyword(None, keyword, comment, pri_int, True),
-                lambda _r: self.refresh(),
+                saved,
             )
             return
 

@@ -291,8 +291,8 @@ def prune(hours: int) -> dict:
         "cross": x("DELETE FROM cross_checks WHERE created_at < ?", (cutoff,)),
     }
     with _lock:
-        _c().execute("PRAGMA wal_checkpoint(TRUNCATE)")  # gộp WAL vào DB, file -wal về 0
-        _c().execute("PRAGMA incremental_vacuum")        # trả trang trống cho ổ đĩa
+        _c().execute("PRAGMA incremental_vacuum")        # trả trang trống cho ổ đĩa (có thể ghi vào WAL)
+        _c().execute("PRAGMA wal_checkpoint(TRUNCATE)")  # gộp WAL vào DB sau cùng, file -wal về 0
     return n
 
 

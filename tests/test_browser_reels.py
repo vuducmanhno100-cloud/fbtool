@@ -10,9 +10,10 @@ db.init(); assert db.q1("PRAGMA user_version")["user_version"] == db.SCHEMA_VERS
 db.update_acc("acc1", fb_name="Vũ Đức Mạnh"); print("OK nâng DB v1→mới nhất, giữ dữ liệu:", db.get_acc("acc1")["fb_name"])
 # --- dùng lại tab rảnh, không mở cửa sổ thứ 2
 class P:
-    def __init__(s, n): s.n=n; s.closed=False; s.h=[]
+    def __init__(s, n): s.n=n; s.closed=False; s.h=[]; s.front=False
     def is_closed(s): return s.closed
     def once(s, ev, cb): s.h.append(cb)
+    async def bring_to_front(s): s.front = True
     async def close(s):
         s.closed=True; ctx.pages.remove(s); [h(s) for h in s.h]
 class Ctx:
@@ -21,10 +22,11 @@ class Ctx:
         s.made+=1; p=P(f"new{s.made}"); s.pages.append(p); return p
 ctx = Ctx(); b = br.BrowserManager(); b._contexts["acc1"]=ctx
 async def t():
-    p1 = await b.new_page("acc1"); assert p1.n=="blank" and ctx.made==0
-    p2 = await b.new_page("acc1"); assert p2.n=="new1"          # tab trống đang dùng → mới mở thêm
+    p1 = await b.new_page("acc1"); assert p1.n=="blank" and ctx.made==1 and p1.front  # dùng tab trống + tạo tab giữ chỗ
+    assert len(ctx.pages)==2, "phải còn 1 tab giữ chỗ để đóng tab làm việc không tắt trình duyệt"
+    p2 = await b.new_page("acc1"); assert p2.n=="new1"          # tab giữ chỗ đang dùng → mở thêm tab giữ chỗ mới
     await p1.close(); await p2.close()
-    p3 = await b.new_page("acc1"); assert ctx.made==2 and len(ctx.pages)==1
+    p3 = await b.new_page("acc1"); assert ctx.made==3 and p3.n=="new2" and len(ctx.pages)==2
 asyncio.run(t()); print("OK dùng lại tab trống, không sinh cửa sổ thừa")
 # --- tự đóng trình duyệt rảnh, giữ nguyên trình duyệt đang bận
 import time as _t

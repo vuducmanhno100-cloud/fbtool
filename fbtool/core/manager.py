@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from urllib.parse import unquote
 
-from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+from playwright.async_api import Error as PlaywrightError, Page, TimeoutError as PlaywrightTimeout
 
 from .. import config
 from . import db
@@ -50,6 +50,7 @@ class AccountRuntime:
     job_task: asyncio.Task | None = None
     tasks: list = field(default_factory=list)
     resting: bool = False                          # đang trong giờ nghỉ 15–20 phút
+    feed_page: Page | None = None                  # tab newfeed giữ suốt session để cuộn liên tục
 
 
 def is_network_error(exc) -> bool:
@@ -429,6 +430,10 @@ class Manager:
             now = time.monotonic()
             now_dt = datetime.now()
 
+            # ── Tạm dừng / bị chặn: đóng tab newfeed đang giữ, nhả trình duyệt cho việc khác ──
+            if rt.feed_page is not None and (self.is_paused(acc) or self.is_blocked(acc)):
+                await self._close_feed_page(rt)
+
             # ── Đang nghỉ giữa 2 session ──
             if rest_until and now_dt < rest_until:
                 await asyncio.sleep(5)
@@ -447,6 +452,7 @@ class Manager:
 
             # ── Hết session → nghỉ + clear queue ──
             if session_end is not None and now >= session_end:
+                await self._close_feed_page(rt)
                 rest_min = random.uniform(*config.get("NEWSFEED_REST_MINUTES_RANGE"))
                 rest_until = datetime.now() + timedelta(minutes=rest_min)
                 session_end = None
@@ -530,29 +536,48 @@ class Manager:
                 await asyncio.sleep(1)
 
     async def _scan_newfeed_chunk(self, rt: AccountRuntime):
-        """Mở newfeed, scroll 1-2 lần, extract posts, tạo job cho bài match (atomic claim URL)."""
+        """Cuộn newfeed liên tục trong suốt session, extract posts, tạo job cho bài match (atomic claim URL).
+        Tab newfeed được giữ lại giữa các lần quét (rt.feed_page) để không tải lại từ đầu feed và
+        không đóng trình duyệt sau mỗi lần quét."""
         acc = rt.acc
+        rules = db.list_keywords(only_enabled=True)
+        if not rules:
+            # Chưa có từ khóa nào thì không cần giữ trình duyệt mở chỉ để cuộn newfeed.
+            # Không giữ page_lock lúc chờ để job thủ công không bị chặn.
+            if rt.feed_page is not None:
+                await self._close_feed_page(rt)
+            await asyncio.sleep(1)
+            return
         async with rt.page_lock:
             if self.shutting_down or acc not in self.rt:
                 return
             if self.is_paused(acc) or self.is_blocked(acc) or rt.resting:
                 return
-            page = await self.browser.new_page(acc)
+            page = rt.feed_page
             try:
-                await fb.goto(page, "https://www.facebook.com/")
-                await asyncio.sleep(2)
+                is_closed = page is None or page.is_closed()
+            except Exception:
+                is_closed = True
+            fresh = is_closed
+            if fresh:
+                rt.feed_page = None
+                page = await self.browser.new_page(acc)
+                rt.feed_page = page
+            try:
+                if fresh:
+                    await fb.goto(page, "https://www.facebook.com/")
+                    await asyncio.sleep(2)
+                # Kiểm tra mỗi lần quét (không chỉ lần mở đầu): tab đang cuộn có thể bị chuyển sang login/checkpoint.
                 kind = fb.url_kind(page.url)
                 if kind:
                     ev.warn("auto", f"newfeed redirect {kind} — tắt acc", account=acc)
+                    await self._close_feed_page(rt)
                     await self.disable_account(acc, kind, f"newfeed redirect {page.url}")
                     return
 
                 await fb.human_scroll(page, scrolls=random.randint(1, 2),
                                       pause_range=config.get("NEWSFEED_PAUSE_BETWEEN_POSTS_RANGE"))
                 posts = await fb.extract_posts_from_newfeed(page, max_posts=15)
-                rules = db.list_keywords(only_enabled=True)
-                if not rules:
-                    return
 
                 created = 0
                 for post in posts:
@@ -599,11 +624,16 @@ class Manager:
                     self.refill(acc)
             except Exception as e:
                 ev.error("auto", f"scan newfeed lỗi: {e}", account=acc)
-            finally:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
+                # Tab lỗi/đã chết → bỏ để lần sau mở tab mới, tránh kẹt session với tab hỏng.
+                await self._close_feed_page(rt)
+
+    async def _close_feed_page(self, rt: AccountRuntime):
+        page, rt.feed_page = rt.feed_page, None
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
     async def _bg_worker(self, rt: AccountRuntime):
         acc = rt.acc
         await self.ready.wait()
@@ -1035,11 +1065,14 @@ class Manager:
                     removed += 1
             except OSError:
                 pass
+        # Dọn các bảng phụ TRƯỚC db.prune() để bước checkpoint/VACUUM cuối đưa luôn WAL về 0.
+        n2 = db.cleanup_seen_posts(config.get("SEEN_POSTS_RETENTION_DAYS"))
+        n3 = db.cleanup_commented_urls(config.get("SEEN_POSTS_RETENTION_DAYS"))
         n = db.prune(hours)
         if removed or n["jobs"] or n["events"]:
             ev.log.info(f"[system] dọn dữ liệu quá {hours} giờ: {n['jobs']} job, {n['checks']} lượt kiểm tra, "
                         f"{n['events']} nhật ký, {removed} ảnh")
-                # (sau khi db.prune(hours) và log)
-        n2 = db.cleanup_commented_urls(config.get("SEEN_POSTS_RETENTION_DAYS"))
         if n2:
-            ev.log.info(f"[system] dọn commented_urls quá {config.get('SEEN_POSTS_RETENTION_DAYS')} ngày: {n2}")
+            ev.log.info(f"[system] dọn seen_posts quá {config.get('SEEN_POSTS_RETENTION_DAYS')} ngày: {n2}")
+        if n3:
+            ev.log.info(f"[system] dọn commented_urls quá {config.get('SEEN_POSTS_RETENTION_DAYS')} ngày: {n3}")
