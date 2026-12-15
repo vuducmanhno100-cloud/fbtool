@@ -501,7 +501,17 @@ class Manager:
                 return
             await box.click()
             await self._job_step(ctx, "c. click comment box")
-            if not await fb.type_comment(page, box, text):
+            # Type có thể mất 40–60s cho comment ~200 ký tự → bọc timeout để tránh treo page_lock
+            type_timeout = min(30 + len(text) * 0.5, 600)   # tối đa 10 phút
+            try:
+                typed = await asyncio.wait_for(
+                    fb.type_comment(page, box, text), timeout=type_timeout)
+            except asyncio.TimeoutError:
+                shot = await fb.screenshot(page, f"{acc}_job{job_id}_type_timeout")
+                self._finish(job_id, "failed",
+                             f"type_timeout: quá {type_timeout:.0f}s để gõ xong", shot)
+                return
+            if not typed:
                 shot = await fb.screenshot(page, f"{acc}_job{job_id}_type")
                 self._finish(job_id, "failed", "type_failed: nội dung trong ô không khớp "
                                                "(thiếu hoặc bị nhân đôi) — đã xóa ô, chưa gửi", shot)

@@ -80,8 +80,7 @@ class ComposeView(ttk.LabelFrame):
     def _update_hint(self):
         n = len(self.selected())
         self.hint.configure(text=f"Sẽ tạo {n} job (mỗi tài khoản 1 job)" if n > 1 else
-                            "Dán comment đã viết sẵn. Xuống dòng bằng Enter.")
-
+                            "Nhập comment đã viết sẵn. Xuống dòng bằng Enter.")
     # ------------------------------------------------------------ gửi
     def send(self, accounts: list[str] | None = None, force=False):
         accounts = accounts or self.selected()

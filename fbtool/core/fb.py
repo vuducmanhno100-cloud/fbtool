@@ -6,8 +6,8 @@ import os
 import re
 import time
 import random
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-
 from playwright.async_api import Page
 
 from .. import config
@@ -52,8 +52,10 @@ SORT_ALL_TEXTS = ["All comments", "Tất cả bình luận", "Newest", "Mới nh
 
 
 def normalize(text: str) -> str:
-    return re.sub(r"\s+", " ", text or "").strip().lower()
-
+    """Chuẩn hoá text về NFC để so khớp ổn định giữa input user (NFC) và inner_text
+    (có thể NFD tuỳ trình duyệt / IME). Collapse khoảng trắng, lowercase."""
+    text = unicodedata.normalize("NFC", text or "")
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 def key_fragment(text: str, limit: int = 80) -> str:
     """Đoạn đặc trưng để dò comment: dòng dài nhất (FB tách mỗi dòng thành 1 phần tử riêng
@@ -208,33 +210,49 @@ def _matches(got: str, want: str) -> bool:
 
 
 async def type_comment(page: Page, box, text: str) -> bool:
-    """Gõ từng ký tự giống người: delay random 80-200ms + pause giữa từ/câu."""
+    """Gõ từng ký tự giống người: delay random 80-200ms + pause giữa từ/câu.
+    - Chuẩn hoá \\t \\r trước khi gõ (tránh Tab di chuyển focus, \\r submit form).
+    - Emoji / non-BMP: insert_text (keyboard.type fail/sai với emoji).
+    - Verify bằng _matches sau khi gõ xong; fail → clear_box + return False.
+    - Exception (page crash, cancel) → cố clear_box rồi re-raise."""
+    # Chuẩn hoá trước khi gõ
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     want = normalize(text)
     lines = text.split("\n")
-    for i, line in enumerate(lines):
-        # random pause trước khi bắt đầu dòng (như đang nghĩ)
-        await asyncio.sleep(random.uniform(0.3, 1.0))
-        words = line.split(" ")
-        for wi, word in enumerate(words):
-            # gõ từng ký tự
-            for ch in word:
-                await page.keyboard.type(ch)
-                await asyncio.sleep(random.uniform(0.08, 0.20))
-            # pause giữa các từ
-            if wi < len(words) - 1:
-                await page.keyboard.type(" ")
-                await asyncio.sleep(random.uniform(0.15, 0.40))
-            # pause sau dấu câu
-            if word and word[-1] in ".,!?;:":
-                await asyncio.sleep(random.uniform(0.4, 1.2))
-        if i < len(lines) - 1:
-            await page.keyboard.press("Shift+Enter")
-    # verify
-    await asyncio.sleep(0.5)
-    if _matches(await _box_text(box), want):
-        return True
-    await _clear_box(page, box)
-    return False
+    try:
+        for i, line in enumerate(lines):
+            # random pause trước khi bắt đầu dòng (như đang nghĩ)
+            await asyncio.sleep(random.uniform(0.3, 1.0))
+            words = line.split(" ")
+            for wi, word in enumerate(words):
+                for ch in word:
+                    if ord(ch) > 0xFFFF:
+                        # Emoji / ký tự ngoài BMP: insert_text thay vì type
+                        await page.keyboard.insert_text(ch)
+                    else:
+                        await page.keyboard.type(ch)
+                    await asyncio.sleep(random.uniform(0.08, 0.20))
+                # pause giữa các từ
+                if wi < len(words) - 1:
+                    await page.keyboard.type(" ")
+                    await asyncio.sleep(random.uniform(0.15, 0.40))
+                # pause sau dấu câu
+                if word and word[-1] in ".,!?;:":
+                    await asyncio.sleep(random.uniform(0.4, 1.2))
+            if i < len(lines) - 1:
+                await page.keyboard.press("Shift+Enter")
+        # chờ DOM ổn định trước khi verify (1s, rộng hơn 0.5s cũ)
+        await asyncio.sleep(1.0)
+        if _matches(await _box_text(box), want):
+            return True
+        await _clear_box(page, box)
+        return False
+    except Exception:
+        try:
+            await _clear_box(page, box)
+        except Exception:
+            pass
+        raise
 
 
 async def box_contains(box, text: str) -> bool:
