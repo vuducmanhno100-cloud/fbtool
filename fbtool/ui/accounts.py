@@ -5,7 +5,8 @@ from tkinter import messagebox, ttk
 from .common import COLORS, STATUS_LABEL, ago, scrolled_tree, sync_tree
 from .dialogs import AddAccountDialog, HistoryDialog, ImageViewer, SettingsDialog
 
-ACTIONS = [("check", "Check ngay"), ("fix", "Fix (đăng nhập)"), ("enable", "Bật lại"),
+ACTIONS = [("pause", "Tạm dừng"), ("check", "Check ngay"), ("fix", "Fix (đăng nhập)"), ("browser", "Mở trình duyệt"),
+           ("enable", "Bật lại"),
            ("evidence", "Bằng chứng"), ("history", "Lịch sử"), ("settings", "Cấu hình")]
 
 
@@ -46,7 +47,9 @@ class AccountsView(ttk.LabelFrame):
         self.rows = {a["account"]: a for a in accs}
         out = []
         for a in accs:
-            if a["login_window_open"]:
+            if a["window_mode"] == "browse":
+                status = "Đang mở trình duyệt — dùng xong thì đóng tab"
+            elif a["login_window_open"]:
                 status = "Đang mở cửa sổ đăng nhập — đăng nhập xong thì đóng tab"
             else:
                 status = STATUS_LABEL.get(a["status"], a["status"])
@@ -56,7 +59,9 @@ class AccountsView(ttk.LabelFrame):
                     status += " · đang chạy"
                 elif a["queued"]:
                     status += f" · {a['queued']} job chờ"
-            tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" else "warn")
+                if a["paused"]:
+                    status = "⏸ Tạm dừng · " + status + (" (đang chạy nốt, chờ chút)" if a["busy"] else "")
+            tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" and not a["paused"] else "warn")
             out.append((a["account"], (a["label"], status,f"{a['today_comments']}/{a['daily_limit']}",ago(a["last_checked"])), (tag,)))
         sync_tree(self.tree, out)
         self._update_buttons()
@@ -67,9 +72,15 @@ class AccountsView(ttk.LabelFrame):
 
     def _update_buttons(self):
         a = self.selected()
+        paused = bool(a and a["paused"])
+        label = "Tiếp tục" if paused else "Tạm dừng"
+        self.buttons["pause"].configure(text=label)
+        self.menu.entryconfigure(0, label=label)
         state = {
-            "check": a and not a["disabled"],
+            "pause": a,
+            "check": a and not a["disabled"] and not paused,
             "fix": a and a["need_fix"] and not a["login_window_open"],
+            "browser": a and not a["login_window_open"] and a["status"] != "no_profile",
             "enable": a and a["disabled"] and not a["need_fix"],
             "evidence": a and a["evidence_screenshot"],
             "history": a, "settings": a,
@@ -90,11 +101,21 @@ class AccountsView(ttk.LabelFrame):
         if not a:
             return
         acc, name, run = a["account"], a["label"], self.app.runner.run
-        if key == "check":
+        if key == "pause":
+            if a["paused"]:
+                run(self.svc.resume(acc), lambda _r: self.app.flash(f"{name} chạy tiếp"))
+            else:
+                run(self.svc.pause(acc), lambda _r: self.app.flash(
+                    f"Đã tạm dừng {name} — job chưa gửi dừng ngay và giữ trong hàng đợi; giờ có thể mở trình duyệt / tắt app"))
+        elif key == "check":
             run(self.svc.check_now(acc), lambda _r: self.app.flash(f"Đã xếp lịch kiểm tra {name}"))
         elif key == "fix":
             run(self.svc.fix(acc), lambda _r: self.app.flash(
                 f"Đang mở trình duyệt của {name} — đăng nhập xong thì đóng tab Facebook đó"))
+        elif key == "browser":
+            run(self.svc.open_browser(acc), lambda _r: self.app.flash(
+                f"Đang mở trình duyệt của {name} — dùng xong thì đóng tab (job đang chạy sẽ làm xong rồi mới mở; "
+                f"muốn mở ngay thì bấm Tạm dừng trước)"))
         elif key == "enable":
             run(self.svc.enable(acc), lambda _r: self.app.flash(f"Đã bật lại {name}, đang kiểm tra"))
         elif key == "evidence" and a["evidence_screenshot"]:

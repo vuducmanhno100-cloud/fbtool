@@ -1,4 +1,4 @@
-camoufox>=0.5.9,<0.6
+camoufox==0.5.9  # 0.5.11 thành lớp vỏ của camoucat/camoucore + kéo thêm gói, đóng gói exe bị thiếu file
 pystray>=0.19
 pillow>=10.0
 pyinstaller>=6.10

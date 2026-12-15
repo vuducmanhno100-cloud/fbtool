@@ -60,7 +60,7 @@ class Service:
     @staticmethod
     def _require_login_closed(acc):
         if login.is_open(acc):
-            raise ServiceError("cửa sổ đăng nhập của acc này đang mở — đóng tab đó trước")
+            raise ServiceError("trình duyệt của acc này đang mở cho người dùng — đóng tab đó trước")
 
     # ------------------------------------------------------------ đọc (luồng UI)
     @staticmethod
@@ -82,6 +82,8 @@ class Service:
                 profile_url=config.account_raw(acc).get("profile_url", ""),
                 browser_running=self.browser.is_running(acc),
                 login_window_open=login.is_open(acc),
+                paused=self.mgr.is_paused(acc),
+                window_mode=login.mode(acc),
                 blocked=bool(st["disabled"]) or st["status"] in config.BLOCK_STATUSES,
                 need_fix=st["status"] in config.NEED_FIX_STATUSES,
                 queued=db.count_queued(acc),
@@ -188,13 +190,34 @@ class Service:
         self._require_acc(acc)
         if db.get_acc(acc)["disabled"]:
             raise ServiceError("Acc đang tắt — dùng [Bật lại] hoặc [Fix]")
+        if self.mgr.is_paused(acc):
+            raise ServiceError("Acc đang tạm dừng — bấm [Tiếp tục] trước")
         self.mgr.push_health(acc, "on_demand")
+
+    async def pause(self, acc):
+        self._check_ready()
+        self._require_acc(acc)
+        await self.mgr.pause_account(acc)
+
+    async def resume(self, acc):
+        self._check_ready()
+        self._require_acc(acc)
+        self.mgr.resume_account(acc)
 
     async def fix(self, acc):
         self._check_ready()
         self._require_acc(acc)
         self._require_login_closed(acc)
         self.mgr.spawn(login.run_fix(self.mgr, acc))
+
+    async def open_browser(self, acc):
+        """Mở trình duyệt của acc để người dùng tự dùng; không đổi trạng thái acc."""
+        self._check_ready()
+        self._require_acc(acc)
+        self._require_login_closed(acc)
+        if not self.browser.profile_exists(acc):
+            raise ServiceError("acc chưa có profile — bấm [Fix (đăng nhập)] trước")
+        self.mgr.spawn(login.run_browse(self.mgr, acc))
 
     async def enable(self, acc):
         self._check_ready()

@@ -62,6 +62,14 @@ async def main():
     print("OK giới hạn nhịp: acc đã bốc phải chờ; vòng 2 chỉ acc còn lượt bốc:", second)
     for a in m.rt: m.rt[a].bg_queue._queue.clear()
     for j in (j1, j2): db.update_job(j, visibility="pending")
+    # ---- acc đang mở trình duyệt cho người dùng không nhận việc kiểm tra
+    from fbtool.core import login
+    login._active["C"] = "browse"; m._next_check.clear(); m.dispatch_verifications()
+    assert not m.rt["C"].bg_queue.qsize(), "acc đang mở trình duyệt không được giao kiểm tra"
+    login._active.pop("C"); print("OK acc đang mở trình duyệt / Fix không bị giao việc kiểm tra")
+    for a in m.rt: m.rt[a].bg_queue._queue.clear()
+    for j in (j1, j2): db.update_job(j, visibility="pending")
+    m._next_check.clear()
     # ---- kết luận theo số acc xác nhận
     results = {}
     async def look(mgr, checker, job, want_shot):

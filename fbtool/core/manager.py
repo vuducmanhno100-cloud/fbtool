@@ -15,6 +15,7 @@ from . import db
 from . import events as ev
 from . import fb
 from . import health
+from . import login
 from . import visibility
 from .browser import BrowserManager, ProfileMissing
 
@@ -46,6 +47,7 @@ class AccountRuntime:
     bg_waiting: bool = False      # bg task đang chờ lock → comment worker nhường lượt
     pending_health: bool = False  # đã có health check trong queue / đang chạy
     current: JobCtx | None = None
+    job_task: asyncio.Task | None = None  # job comment đang chạy — hủy riêng được khi [Tạm dừng]
     tasks: list = field(default_factory=list)
 
 
@@ -213,6 +215,34 @@ class Manager:
     def acc_active(self, acc) -> bool:
         return acc in self.rt and not self.is_blocked(acc)
 
+    @staticmethod
+    def is_paused(acc) -> bool:
+        return bool(config.account_raw(acc).get("paused"))
+
+    async def pause_account(self, acc):
+        """[Tạm dừng]: không nhận job / kiểm tra mới; job đang chạy chưa bấm gửi thì dừng ngay và về hàng đợi.
+        Job đã bấm gửi thì chạy nốt phần xác nhận (vài giây) — dừng giữa chừng có thể gửi trùng."""
+        config.update_account(acc, {"paused": True})
+        rt = self.rt.get(acc)
+        if not rt:
+            return
+        stopped = self.interrupt_job(acc, "paused")
+        while not rt.comment_queue.empty():
+            rt.comment_queue.get_nowait()
+        rt.in_queue.clear()
+        while not rt.bg_queue.empty():  # kiểm tra comment đang chờ → trả lại cho acc khác
+            t = rt.bg_queue.get_nowait()
+            if t["type"] == "visibility":
+                db.update_job(t["job_id"], visibility=t.get("prev", "pending"))
+        rt.pending_health = False
+        ev.info("account", "tạm dừng" + (" — đã dừng job đang chạy (chưa gửi), job quay lại hàng đợi" if stopped else ""),
+                account=acc)
+
+    def resume_account(self, acc):
+        config.update_account(acc, {"paused": False})
+        ev.info("account", "tiếp tục chạy", account=acc)
+        self.refill(acc)
+
     async def disable_account(self, acc, status, evidence=None):
         if db.get_acc(acc)["disabled"]:
             return
@@ -268,7 +298,7 @@ class Manager:
     # ------------------------------------------------------------ queue
     def refill(self, acc):
         rt = self.rt.get(acc)
-        if not rt or self.shutting_down or not self.ready.is_set():
+        if not rt or self.shutting_down or not self.ready.is_set() or self.is_paused(acc):
             return
         space = rt.comment_queue.maxsize - rt.comment_queue.qsize()
         if space <= 0:
@@ -284,7 +314,7 @@ class Manager:
 
     def push_bg(self, acc, task: dict) -> bool:
         rt = self.rt.get(acc)
-        if not rt or self.shutting_down:
+        if not rt or self.shutting_down or self.is_paused(acc):
             return False
         if task["type"] == "health" and rt.pending_health:
             return True
@@ -323,7 +353,8 @@ class Manager:
             return
         checked = db.checkers_of([j["id"] for j in pool])
         active = [a for a in self.rt if self.acc_active(a)]
-        free = {a for a in active if not self.rt[a].bg_queue.qsize()}
+        # acc đang tạm dừng / đang mở trình duyệt cho người dùng không nhận việc kiểm tra
+        free = {a for a in active if not self.rt[a].bg_queue.qsize() and not login.is_open(a) and not self.is_paused(a)}
         now = datetime.now()
         deadline = timedelta(minutes=config.get("VERIFY_DEADLINE_MINUTES"))
 
@@ -396,12 +427,21 @@ class Manager:
                 async with rt.page_lock:
                     if self.shutting_down or acc not in self.rt:
                         break
+                    if self.is_paused(acc):
+                        continue  # job vẫn queued, [Tiếp tục] sẽ đưa lại vào hàng
                     await self.ensure_fresh_health(acc)
                     if self.is_blocked(acc):
                         db.cancel_job(job_id, "account_blocked")
                     elif db.get_job(job_id)["status"] == "queued":
                         ran = True
-                        await self._run_comment_job(rt, job_id)
+                        rt.job_task = asyncio.create_task(self._run_comment_job(rt, job_id))
+                        try:
+                            await asyncio.wait({rt.job_task})  # job bị hủy riêng (người dùng mở trình duyệt) không dừng worker
+                        except asyncio.CancelledError:
+                            rt.job_task.cancel()
+                            raise
+                        finally:
+                            rt.job_task = None
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -425,6 +465,10 @@ class Manager:
                     rt.bg_waiting = False
                     if self.shutting_down or acc not in self.rt:
                         break
+                    if self.is_paused(acc):
+                        if task["type"] == "visibility":
+                            db.update_job(task["job_id"], visibility=task.get("prev", "pending"))
+                        continue
                     if task["type"] == "health":
                         await health.run(self, acc, task["trigger"], task["steps"],
                                                  reschedule=task.get("reschedule", True))
@@ -556,8 +600,14 @@ class Manager:
             else:
                 self._finish(job_id, "uncertain", "post_uncertain: đã gửi nhưng chưa thấy comment (có thể chờ duyệt) "
                                                   f"— KHÔNG tự gửi lại · {later}", None)
+        except asyncio.CancelledError:
+            if ctx.cancel_reason == "paused" and not ctx.submitted:
+                self._requeue_paused(job_id, acc)
+            raise
         except TaskCancelled as tc:
-            if tc.reason == "shutdown":
+            if tc.reason == "paused":
+                self._requeue_paused(job_id, acc)
+            elif tc.reason == "shutdown":
                 self._finish(job_id, "failed", "shutdown (chưa submit, gửi lại an toàn)", shot)
             else:
                 self._finish(job_id, "cancelled", tc.reason, shot)
@@ -590,6 +640,22 @@ class Manager:
                     await page.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _requeue_paused(job_id, acc):
+        db.update_job(job_id, status="queued", step=None, started_at=None,
+                      error="tạm dừng (chưa gửi) — chạy lại từ đầu khi bấm Tiếp tục")
+        ev.info("job", "dừng ngay (chưa gửi) do tạm dừng — chạy lại khi bấm Tiếp tục", account=acc, job_id=job_id)
+
+    def interrupt_job(self, acc, reason) -> bool:
+        """Dừng ngay job comment đang chạy của acc nếu CHƯA bấm gửi. Đã bấm Enter thì để chạy nốt."""
+        rt = self.rt.get(acc)
+        if not rt or not rt.current or rt.current.submitted:
+            return False
+        rt.current.cancel_reason = reason
+        if rt.job_task and not rt.job_task.done():
+            rt.job_task.cancel()
+        return True
 
     @staticmethod
     def _comment_id_sniffer(captured: dict):

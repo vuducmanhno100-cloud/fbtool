@@ -69,6 +69,7 @@ DEFAULTS = {
 
     "HEALTH_RETRY_MINUTES": 5,
     "LOGIN_WINDOW_TIMEOUT_MINUTES": 15,
+    "BROWSE_WINDOW_TIMEOUT_MINUTES": 60,  # [Mở trình duyệt]: quá giờ tự đóng tab để job không chờ mãi
 
     "CROSS_CHECK_ENABLED": True,
     "CROSS_CHECK_INTERVAL_MINUTES": 1440,
