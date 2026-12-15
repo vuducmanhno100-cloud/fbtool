@@ -541,7 +541,8 @@ async def extract_posts_from_feed(page: Page, max_posts: int = 20,
 # NEWSFEED — parse like / time, extract posts
 # ══════════════════════════════════════════════════════════════
 def parse_like_count(text: str) -> int:
-    """'1.2K'→1200, '500'→500, '1,2K'→1200, '2M'→2000000, '1.234'→1234, '1,234'→1234."""
+    """'1.2K'→1200, '500'→500, '1,2K'→1200, '2M'→2000000, '1.234'→1234, '1,234'→1234.
+    Không parse được → 0 (không raise)."""
     if not text:
         return 0
     m = re.search(r'(\d[\d.,]*)\s*([KkMm]?)', text)
@@ -549,16 +550,17 @@ def parse_like_count(text: str) -> int:
         return 0
     num_str = m.group(1)
     unit = m.group(2).upper()
-    if unit:
-        # 1.2K / 1,2K → 1.2 * 1000
-        num = float(num_str.replace(',', '.'))
-        if unit == 'K':
-            return int(num * 1000)
-        if unit == 'M':
-            return int(num * 1000000)
-    # Không có K/M → dấu . hoặc , là ngăn nghìn (FB VN hiển thị "1.234 lượt thích")
-    digits = re.sub(r'[.,]', '', num_str)
-    return int(digits) if digits.isdigit() else 0
+    try:
+        if unit:
+            num = float(num_str.replace(',', '.'))
+            if unit == 'K':
+                return int(num * 1000)
+            if unit == 'M':
+                return int(num * 1000000)
+        digits = re.sub(r'[.,]', '', num_str)
+        return int(digits) if digits.isdigit() else 0
+    except (ValueError, TypeError):
+        return 0
 
 def parse_time_ago(text: str) -> int | None:
     """Trả số phút ước tính. None = không rõ / quá cũ (skip luôn)."""

@@ -123,32 +123,6 @@ class Service:
                 "frozen": config.FROZEN, "install_mode": winutil.install_mode()}
 
     # ------------------------------------------------------------ jobs (core loop)
-    async def create_job(self, account, post_url, comment_text, force=False) -> int:
-        self._check_running()
-        self._require_acc(account)
-        url, text = (post_url or "").strip(), (comment_text or "").strip()
-        if len(url) > MAX_URL or not is_fb_url(url):
-            raise ServiceError("Link phải là bài viết / reel trên facebook.com (hoặc fb.watch)", code="invalid")
-        if not text:
-            raise ServiceError("Nội dung comment trống", code="invalid")
-        if len(text) > MAX_COMMENT:
-            raise ServiceError(f"Comment dài quá {MAX_COMMENT} ký tự", code="invalid")
-        st = db.get_acc(account)
-        name = self.label(account, st)
-        if self.mgr.is_blocked(account):
-            raise ServiceError(f"{name} đang {st['status']}" + (" (đã tắt)" if st["disabled"] else ""),
-                               code="account_blocked")
-        if not force:
-            dup = db.find_duplicate(account, url, config.get("DUPLICATE_WINDOW_MINUTES"))
-            if dup:
-                raise ServiceError(f"{name} đã/đang comment bài này (job #{dup['id']}, {dup['status']})",
-                                   code="duplicate", job_id=dup["id"])
-        if db.count_queued(account) >= config.get("COMMENT_QUEUE_MAX"):
-            raise ServiceError(f"{name} đang có {config.get('COMMENT_QUEUE_MAX')} job chờ, vui lòng đợi")
-        job_id = db.create_job(account, url, text)
-        ev.info("job", "tạo job" + (" (force)" if force else ""), account=account, job_id=job_id)
-        self.mgr.refill(account)
-        return job_id
 
     async def create_job(self, account, post_url, comment_text, force=False, priority=None,
                         source="manual", like_count=None, time_ago_min=None, post_time=None,
@@ -184,6 +158,20 @@ class Service:
         self.mgr.refill(account)
         return job_id
 
+    async def create_jobs(self, accounts: list[str], post_url, comment_text, force=False) -> dict:
+        """Cùng 1 comment cho nhiều acc. Lỗi chung (link / nội dung) ném ngay; lỗi riêng từng acc gom lại.
+        Trả {"created": [(acc, job_id)], "duplicates": [(acc, lỗi)], "errors": [(acc, lỗi)]}."""
+        if not accounts:
+            raise ServiceError("Chưa chọn tài khoản nào")
+        out = {"created": [], "duplicates": [], "errors": []}
+        for acc in accounts:
+            try:
+                out["created"].append((acc, await self.create_job(acc, post_url, comment_text, force)))
+            except ServiceError as e:
+                if e.code == "invalid":  # link / nội dung sai: giống nhau cho mọi acc → raise luôn
+                    raise
+                out["duplicates" if e.code == "duplicate" else "errors"].append((acc, str(e)))
+        return out
     async def cancel_job(self, job_id):
         if not db.cancel_job(job_id, "user_cancelled"):
             raise ServiceError("Chỉ hủy được job đang chờ (queued)")

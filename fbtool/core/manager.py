@@ -499,10 +499,10 @@ class Manager:
                     if self.shutting_down or acc not in self.rt:
                         break
                     if self.is_paused(acc):
-                        # put lại queue (PriorityQueue cần tuple)
-                        prio = db.get_job(job_id)["priority"] or 0
-                        rt.comment_queue.put_nowait((-prio, job_id))
-                        rt.in_queue.add(job_id)
+                        if job_id not in rt.in_queue:    # tránh duplicate khi pause/resume nhiều lần
+                            prio = db.get_job(job_id)["priority"] or 0
+                            rt.comment_queue.put_nowait((-prio, job_id))
+                            rt.in_queue.add(job_id)
                         continue
                     await self.ensure_fresh_health(acc)
                     if self.is_blocked(acc):
@@ -543,7 +543,8 @@ class Manager:
                 await asyncio.sleep(2)
                 kind = fb.url_kind(page.url)
                 if kind:
-                    ev.warn("auto", f"newfeed redirect {kind}", account=acc)
+                    ev.warn("auto", f"newfeed redirect {kind} — tắt acc", account=acc)
+                    await self.disable_account(acc, kind, f"newfeed redirect {page.url}")
                     return
 
                 await fb.human_scroll(page, scrolls=random.randint(1, 2),
@@ -933,7 +934,7 @@ class Manager:
                         earliest = after_last
 
                 job_id = db.create_job(acc, post["post_url"], rule["comment_text"],
-                                       not_before=db.ts(earliest))
+                       not_before=db.ts(earliest), source="group")
                 db.update_seen_post(post["post_id"],
                                     matched_keyword=rule["keyword"],
                                     job_id=job_id, status="comment_scheduled")
