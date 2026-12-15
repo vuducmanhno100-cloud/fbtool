@@ -18,10 +18,17 @@ def setup_logging():
     log.setLevel(logging.INFO)
     if log.handlers:
         return
-    fh = RotatingFileHandler(os.path.join(config.LOG_DIR, "app.log"), maxBytes=5_000_000,
-                             backupCount=3, encoding="utf-8")
-    fh.setFormatter(_FMT)
-    log.addHandler(fh)
+    # app.log có thể đang bị chương trình khác giữ / khóa (Windows: PermissionError) → thử tên khác,
+    # vẫn không được thì chạy không có file log thay vì làm app (và selftest) chết ngay lúc mở.
+    for name in ("app.log", f"app-{os.getpid()}.log"):
+        try:
+            fh = RotatingFileHandler(os.path.join(config.LOG_DIR, name), maxBytes=5_000_000,
+                                     backupCount=3, encoding="utf-8")
+        except OSError:
+            continue
+        fh.setFormatter(_FMT)
+        log.addHandler(fh)
+        break
     if sys.stderr is not None and getattr(sys.stderr, "name", "") != os.devnull:
         sh = logging.StreamHandler()
         sh.setFormatter(_FMT)

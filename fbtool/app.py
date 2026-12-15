@@ -14,9 +14,16 @@ def main():
     parser.add_argument("--minimized", action="store_true", help="chạy ẩn ở khay hệ thống (khởi động cùng Windows)")
     parser.add_argument("--selftest", action="store_true", help="kiểm tra bản build rồi thoát")
     args, _ = parser.parse_known_args()
+    if args.selftest:  # kẹt quá 150 giây ở BẤT KỲ bước nào → in vị trí kẹt ra terminal rồi tự thoát
+        import faulthandler
+        try:
+            faulthandler.dump_traceback_later(150, exit=True, file=sys.stderr)
+        except Exception:
+            pass
 
     from . import config, winutil
     config.ensure_dirs()
+    config.ensure_temp_dir()
     config.load()
     from .core import events as ev
     ev.setup_logging()

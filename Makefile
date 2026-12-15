@@ -54,9 +54,9 @@ $(DIST)/$(APP).exe: $(SOURCES) build/seed.db assets/app.ico
 exe: env $(DIST)/$(APP).exe
 
 selftest: exe
-	@log="$(DATA_DIR)/logs/selftest.txt"; rm -f "$$log"; \
+	@rm -f "$(DATA_DIR)/log/selftest.txt" 2>/dev/null || true; \
 	echo "===== Selftest $(DIST)/$(APP).exe ====="; \
-	rc=0; "$(DIST)/$(APP).exe" --selftest || rc=$$?; cat "$$log" 2>/dev/null || true; exit $$rc
+	rc=0; "$(DIST)/$(APP).exe" --selftest || rc=$$?; exit $$rc
 
 $(SETUP): $(DIST)/$(APP).exe installer/fbtool.iss
 	bash tools/iscc.sh /Q /DAppVersion=$(VERSION) installer/fbtool.iss

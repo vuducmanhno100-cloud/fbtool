@@ -19,7 +19,8 @@ else:
 DB_PATH = os.path.join(DATA_DIR, "fb_tool.db")
 PROFILES_DIR = os.path.join(DATA_DIR, "profiles")
 SCREENSHOTS_DIR = os.path.join(DATA_DIR, "screenshots")
-LOG_DIR = os.path.join(DATA_DIR, "logs")
+# "log" thay cho "logs": đường dẫn ...\\FBCommentTool\\logs cũ bị một chương trình ngoài giữ quyền / làm treo khi truy cập
+LOG_DIR = os.path.join(DATA_DIR, "log")
 UPDATE_DIR = os.path.join(DATA_DIR, "update")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 
@@ -38,9 +39,60 @@ def resource_path(rel: str) -> str:
     return os.path.join(RESOURCE_DIR, rel)
 
 
-def ensure_dirs():
-    for d in (DATA_DIR, PROFILES_DIR, SCREENSHOTS_DIR, LOG_DIR, UPDATE_DIR):
+def _writable_dir(d: str) -> bool:
+    try:
         os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, f".w{os.getpid()}")
+        with open(probe, "w") as f:
+            f.write("x")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_dirs():
+    global LOG_DIR
+    for d in (DATA_DIR, PROFILES_DIR, SCREENSHOTS_DIR, UPDATE_DIR):
+        os.makedirs(d, exist_ok=True)
+    # logs/ bị chương trình khác khóa / sai quyền thì dùng thư mục dự phòng — log không được làm app chết.
+    local = os.environ.get("LOCALAPPDATA")
+    for d in (LOG_DIR, os.path.join(local, APP_NAME, "log") if local else None):
+        if d and _writable_dir(d):
+            LOG_DIR = d
+            return
+
+
+
+TEMP_NOTE = ""
+
+
+def ensure_temp_dir():
+    """Playwright/Camoufox tạo thư mục tạm mỗi lần mở trình duyệt. Dùng thư mục tạm riêng của app thay cho
+    %TEMP% chung của Windows (có thể hỏng quyền / bị phần mềm diệt virus chặn → EPERM mkdtemp, trình duyệt không mở)."""
+    import shutil
+    import tempfile
+    import time
+    own = os.path.join(DATA_DIR, "tmp")
+    try:
+        os.makedirs(own, exist_ok=True)
+        cutoff = time.time() - 86400
+        for name in os.listdir(own):  # rác > 1 ngày của lần chạy trước (app bị tắt ngang); không đụng đồ đang dùng
+            path = os.path.join(own, name)
+            if os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        # KHÔNG dùng tempfile.mkdtemp để thử: trên Windows, lỗi quyền khi tạo thư mục bị nó coi là "trùng tên"
+        # và thử lại gần như vô hạn → treo app.
+        probe = os.path.join(own, f"probe{os.getpid()}")
+        os.makedirs(probe, exist_ok=True)
+        os.rmdir(probe)
+    except OSError as e:
+        global TEMP_NOTE
+        TEMP_NOTE = f"không dùng được {own}: {e}"
+        return  # không dùng được thì giữ %TEMP% mặc định
+    for k in ("TEMP", "TMP"):
+        os.environ[k] = own
+    tempfile.tempdir = own
 
 
 DEFAULTS = {

@@ -13,6 +13,7 @@ VPY = os.path.join(VENV, "Scripts", "python.exe") if os.name == "nt" else os.pat
 REQ = os.path.join(ROOT, "requirements.txt")
 PY_MIN = (3, 11)
 PIP_MIN = "24.0"
+PIP_NET = ("--timeout", "20", "--retries", "2")  # mạng lỗi thì báo lỗi sau ~1 phút thay vì treo lâu
 
 # Chạy trong venv: in ra các dòng requirements chưa thỏa (thiếu hoặc version không khớp)
 UNSATISFIED = r"""
@@ -77,7 +78,13 @@ def main():
         run(sys.executable, "-m", "venv", VENV)
 
     step(3, f"pip (yêu cầu >= {PIP_MIN})")
-    run(VPY, "-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", f"pip>={PIP_MIN}")
+    # Kiểm tra tại chỗ trước: pip đủ mới thì không gọi mạng (trước đây bước này luôn hỏi PyPI → treo khi mạng chập chờn)
+    probe = ("import sys, pip; v = tuple(int(x) for x in pip.__version__.split('.')[:2]); "
+             f"sys.exit(0 if v >= {tuple(int(x) for x in PIP_MIN.split('.')[:2])} else 1)")
+    if subprocess.run([VPY, "-c", probe]).returncode == 0:
+        print("[OK] pip đủ mới")
+    else:
+        run(VPY, "-m", "pip", "install", *PIP_NET, "--disable-pip-version-check", "-q", "--upgrade", f"pip>={PIP_MIN}")
 
     step(4, "Gói trong requirements.txt")
     res = subprocess.run([VPY, "-c", UNSATISFIED, REQ], capture_output=True, text=True, encoding="utf-8")
@@ -85,7 +92,7 @@ def main():
     sys.stdout.write(res.stderr)
     for m in missing:
         print("[*]", m)
-    pip = [VPY, "-m", "pip", "install", "--disable-pip-version-check"]
+    pip = [VPY, "-m", "pip", "install", *PIP_NET, "--disable-pip-version-check"]
     if mode == "latest":
         print("[*] Chế độ latest: nâng mọi gói lên bản mới nhất cho phép")
         run(*pip, "--upgrade", "--upgrade-strategy", "eager", "-r", REQ)
