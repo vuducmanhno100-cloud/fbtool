@@ -43,6 +43,7 @@ class AccountRuntime:
     comment_queue: asyncio.PriorityQueue          # đổi từ asyncio.Queue → PriorityQueue
     bg_queue: asyncio.Queue
     page_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    health_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # MỚI: health chạy song song với job
     in_queue: set = field(default_factory=set)
     bg_waiting: bool = False
     pending_health: bool = False
@@ -51,7 +52,6 @@ class AccountRuntime:
     tasks: list = field(default_factory=list)
     resting: bool = False                          # đang trong giờ nghỉ 15–20 phút
     feed_page: Page | None = None                  # tab newfeed giữ suốt session để cuộn liên tục
-
 
 def is_network_error(exc) -> bool:
     if isinstance(exc, (PlaywrightTimeout, asyncio.TimeoutError, TimeoutError)):
@@ -468,6 +468,13 @@ class Manager:
                 duration = random.uniform(*config.get("NEWSFEED_SESSION_MINUTES_RANGE")) * 60
                 session_end = now + duration
                 ev.info("auto", f"bắt đầu session newfeed {duration/60:.1f} phút", account=acc)
+                # Mở tab keeper (about:blank) ngay khi session bắt đầu — giữ process camoufox sống
+                # suốt session và cả lúc nghỉ (khi tab feed đóng). Acc bị block/pause thì không mở.
+                if not self.is_blocked(acc) and not self.is_paused(acc):
+                    try:
+                        await self.browser.ensure_keeper(acc)
+                    except Exception as e:
+                        ev.warn("auto", f"không mở được tab keeper: {e}", account=acc)
 
             # ── Hết session → nghỉ + clear queue ──
             if session_end is not None and now >= session_end:
@@ -661,24 +668,32 @@ class Manager:
             try:
                 if self.is_blocked(acc) and task["type"] != "health":
                     continue
-                rt.bg_waiting = True
-                async with rt.page_lock:
-                    rt.bg_waiting = False
-                    if self.shutting_down or acc not in self.rt:
-                        break
-                    if self.is_paused(acc):
-                        if task["type"] == "visibility":
-                            db.update_job(task["job_id"], visibility=task.get("prev", "pending"))
-                        continue
-                    if task["type"] == "health":
+                if task["type"] == "health":
+                    # Health chạy SONG SONG với job: không dùng page_lock, không set bg_waiting
+                    # (job không chờ health; health mở tab riêng trong cùng cửa sổ acc).
+                    async with rt.health_lock:
+                        if self.shutting_down or acc not in self.rt:
+                            break
+                        if self.is_paused(acc):
+                            continue
                         await health.run(self, acc, task["trigger"], task["steps"],
-                                                 reschedule=task.get("reschedule", True))
-                    elif task["type"] == "visibility":
-                        await visibility.run_visibility(self, acc, task)
-                    elif task["type"] == "cross":
-                        await visibility.run_cross_check(self, acc, task["target"])
-                    elif task["type"] == "group_scan":
-                        await self._run_group_scan(acc, task["watcher_id"])
+                                         reschedule=task.get("reschedule", True))
+                else:
+                    rt.bg_waiting = True
+                    async with rt.page_lock:
+                        rt.bg_waiting = False
+                        if self.shutting_down or acc not in self.rt:
+                            break
+                        if self.is_paused(acc):
+                            if task["type"] == "visibility":
+                                db.update_job(task["job_id"], visibility=task.get("prev", "pending"))
+                            continue
+                        if task["type"] == "visibility":
+                            await visibility.run_visibility(self, acc, task)
+                        elif task["type"] == "cross":
+                            await visibility.run_cross_check(self, acc, task["target"])
+                        elif task["type"] == "group_scan":
+                            await self._run_group_scan(acc, task["watcher_id"])
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -688,7 +703,6 @@ class Manager:
                 # reset sau khi chạy xong để scheduler không đẩy thêm check trùng lúc đang chạy
                 if task["type"] == "health":
                     rt.pending_health = False
-
     async def ensure_fresh_health(self, acc):
         st = db.get_acc(acc)
         last = db.parse(st["last_checked"])
@@ -1023,7 +1037,8 @@ class Manager:
                 now = datetime.now()
                 ev.check_disk_space()
                 self.dispatch_verifications()
-                await self._close_idle_browsers()
+                # KHÔNG tự đóng browser khi rảnh — tab keeper giữ process camoufox sống.
+                # (BROWSER_IDLE_CLOSE_MINUTES giữ trong config default 0, code không gọi đóng.)
                 for acc in list(self.rt):
                     self.refill(acc)
                     if not self.acc_active(acc) or not config.health_config(acc)["enabled"]:
@@ -1054,20 +1069,6 @@ class Manager:
             except Exception as e:
                 ev.error("system", f"scheduler lỗi: {e}")
             await asyncio.sleep(30)
-
-    async def _close_idle_browsers(self):
-        """Đóng trình duyệt của acc rảnh quá BROWSER_IDLE_CLOSE_MINUTES — mỗi Camoufox ~250 MB RAM.
-        Lần làm việc sau tự mở lại (mất vài giây)."""
-        minutes = config.get("BROWSER_IDLE_CLOSE_MINUTES")
-        if not minutes:
-            return
-        for acc, rt in list(self.rt.items()):
-            if (not self.browser.is_running(acc) or rt.page_lock.locked() or rt.comment_queue.qsize()
-                    or rt.bg_queue.qsize() or self.browser.idle_seconds(acc) < minutes * 60):
-                continue
-            async with rt.page_lock:  # giữ khóa để không job nào chen vào lúc đang đóng
-                if self.browser.idle_seconds(acc) >= minutes * 60 and not rt.comment_queue.qsize():
-                    await self.browser.stop_account(acc, f"rảnh {minutes} phút, tiết kiệm RAM")
 
     @staticmethod
     def _maintenance():

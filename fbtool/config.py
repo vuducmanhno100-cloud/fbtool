@@ -110,7 +110,7 @@ DEFAULTS = {
     "HIDDEN_CONFIRMATIONS": 2,
     "AUTO_START_HEALTH_CHECK": True,
     "AUTO_CLOSE_BROWSER_ON_BLOCK": True,
-    "BROWSER_IDLE_CLOSE_MINUTES": 3,  # đóng trình duyệt rảnh để tiết kiệm RAM; 0 = luôn mở
+    "BROWSER_IDLE_CLOSE_MINUTES": 0,  # đóng trình duyệt rảnh để tiết kiệm RAM; 0 = luôn mở
 
     "DUPLICATE_WINDOW_MINUTES": 60,
     "SHUTDOWN_TIMEOUT": 90,

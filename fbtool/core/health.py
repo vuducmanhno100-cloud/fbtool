@@ -92,6 +92,11 @@ async def run(mgr, acc, trigger, steps, reschedule=True):
     common = dict(last_checked=db.now(), last_check_duration_ms=int((time.monotonic() - t0) * 1000))
 
     if result == "unknown":
+        # Acc có thể vừa bị disable trong lúc check (vd job chạy song song phát hiện checkpoint →
+        # disable_account đóng context → tab health chết → exception). Không ghi đè status đã chốt.
+        if db.get_acc(acc)["disabled"]:
+            ev.warn("account", f"health check lỗi nhưng acc đã bị disable: {error}", account=acc)
+            return "unknown"
         # lỗi khi check → không tính là bị hạn chế, thử lại sớm
         db.update_acc(acc, status="unknown", last_error=error,
                       next_check_at=db.ts(now + timedelta(minutes=retry_min)), **common)
