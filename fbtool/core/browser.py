@@ -4,8 +4,7 @@ Cơ chế tiết kiệm RAM & giữ process:
 - 1 tiến trình Playwright (node) dùng chung cho mọi acc.
 - Mỗi acc 1 cửa sổ Camoufox (persistent context, headless=False).
 - Tab keeper (about:blank) giữ process camoufox sống khi acc nghỉ — không bao giờ bị lease/đóng.
-  Keeper chỉ được tạo khi session newfeed bắt đầu (ensure_keeper). Khi user bấm [Mở trình duyệt]/[Fix]
-  lần đầu (acc chưa từng chạy session) → không tạo keeper, chỉ mở tab thao tác như logic cũ.
+  Keeper ưu tiên TÁI DỤNG tab about:blank sẵn có (từ persistent context) để tránh mở thêm cửa sổ.
 - Tab thao tác (job / feed / health) mở/đóng theo nhu cầu; khi đóng, keeper vẫn giữ process.
 - Keeper bị user tắt tay → tự tạo lại (nếu context còn sống và acc vẫn muốn keeper).
 Binary Camoufox không đóng gói vào bản cài mà nằm trong cache của camoufox (%LOCALAPPDATA%\\camoufox)."""
@@ -19,7 +18,7 @@ from playwright.async_api import BrowserContext, Page, Playwright, async_playwri
 from .. import config
 from . import events as ev
 
-# Thiết lập Firefox giảm RAM (không ảnh hưởng thao tác comment)
+# Thiết lập Firefox giảm RAM + ưu tiên mở tab mới trong cùng cửa sổ
 LOW_MEMORY_PREFS = {
     "fission.autostart": False,               # không tách mỗi site 1 tiến trình
     "dom.ipc.processCount": 1,
@@ -33,6 +32,14 @@ LOW_MEMORY_PREFS = {
     "media.autoplay.blocking_policy": 2,
     "network.prefetch-next": False,
     "network.dns.disablePrefetch": True,
+    # Ưu tiên tab trong cùng cửa sổ (giảm nguy cơ mỗi page mở 1 cửa sổ mới)
+    "browser.startup.homepage": "about:blank",
+    "browser.startup.page": 0,                # 0 = about:blank khi khởi động
+    "browser.tabs.loadInBackground": True,
+    "browser.tabs.loadDivertedInBackground": True,
+    "browser.tabs.insertRelatedAfterCurrent": True,
+    "browser.link.open_newwindow": 3,         # 3 = mở tab mới (trong cửa sổ hiện tại)
+    "browser.link.open_newwindow.restriction": 0,
 }
 
 
@@ -66,13 +73,13 @@ class BrowserManager:
         self._pw_lock = asyncio.Lock()
         self._contexts: dict[str, BrowserContext] = {}
         self._start_locks: dict[str, asyncio.Lock] = {}
-        self._leased: dict[str, set[Page]] = {}     # tab đang được job / check sử dụng
+        self._leased: dict[str, set[Page]] = {}
         self._last_used: dict[str, float] = {}
         self._bring_tasks: set[asyncio.Task] = set()
-        self.ready = False                          # True khi đã có binary Camoufox
-        # Keeper: tab trắng giữ process camoufox sống khi acc nghỉ (không lease, không đóng)
+        self.ready = False
+        # Keeper: tab trắng giữ process camoufox sống khi acc nghỉ
         self._keepers: dict[str, Page] = {}
-        self._keeper_wanted: dict[str, bool] = {}   # acc nào đang muốn keeper (session newfeed đã từng chạy)
+        self._keeper_wanted: dict[str, bool] = {}
         self._lease_locks: dict[str, asyncio.Lock] = {}
 
     # ------------------------------------------------------------ profile
@@ -109,32 +116,51 @@ class BrowserManager:
             return self._pw
 
     # ------------------------------------------------------------ keeper tab
+    def _on_keeper_close(self, acc: str, page: Page):
+        """Keeper bị đóng (user tắt tay / crash tab) → xóa khỏi cache và tự tạo lại nếu cần."""
+        if self._keepers.get(acc) is page:
+            self._keepers.pop(acc, None)
+            if self._keeper_wanted.get(acc) and acc in self._contexts:
+                try:
+                    asyncio.get_running_loop().create_task(self._recreate_keeper(acc))
+                except RuntimeError:
+                    pass
+
     async def _ensure_keeper(self, acc: str, ctx: BrowserContext) -> Page:
-        """Tạo tab keeper (about:blank) nếu chưa có. PHẢI gọi trong _lease_lock(acc)."""
+        """Đảm bảo acc có tab keeper. Ưu tiên tái dụng tab about:blank sẵn có (tránh mở thêm cửa sổ).
+        PHẢI gọi trong _lease_lock(acc)."""
         k = self._keepers.get(acc)
         if k is not None and not k.is_closed():
             return k
+
+        # Ưu tiên tái dụng tab about:blank chưa được lease (thường là tab khởi tạo của persistent context)
+        leased = self._leased.get(acc, set())
+        for p in ctx.pages:
+            if p in leased or p.is_closed():
+                continue
+            try:
+                url = p.url or ""
+            except Exception:
+                url = ""
+            if url in ("about:blank", ""):
+                self._keepers[acc] = p
+                p.once("close", lambda _p, a=acc, pg=p: self._on_keeper_close(a, pg))
+                ev.info("system", "tái dụng tab about:blank làm keeper", account=acc)
+                return p
+
+        # Không có tab phù hợp → tạo keeper mới
         page = await ctx.new_page()
         try:
             await page.goto("about:blank")
         except Exception:
             pass
         self._keepers[acc] = page
-
-        def on_close(_p, a=acc, pg=page):
-            if self._keepers.get(a) is pg:
-                self._keepers.pop(a, None)
-                # Tự tạo lại nếu vẫn muốn keeper và context còn sống (tránh process chết khi user tắt tay)
-                if self._keeper_wanted.get(a) and a in self._contexts:
-                    try:
-                        asyncio.get_running_loop().create_task(self._recreate_keeper(a))
-                    except RuntimeError:
-                        pass
-        page.once("close", on_close)
+        page.once("close", lambda _p, a=acc, pg=page: self._on_keeper_close(a, pg))
+        ev.info("system", "tạo tab keeper mới", account=acc)
         return page
 
     async def _recreate_keeper(self, acc: str):
-        await asyncio.sleep(0.5)  # chờ context ổn định (tránh tạo ngay lúc context đang đóng)
+        await asyncio.sleep(0.5)
         ctx = self._contexts.get(acc)
         if ctx and self._keeper_wanted.get(acc):
             async with self._lease_lock(acc):
@@ -185,10 +211,17 @@ class BrowserManager:
             ctx.set_default_timeout(config.get("ELEMENT_TIMEOUT_SECONDS") * 1000)
             ctx.set_default_navigation_timeout(config.get("PAGE_LOAD_TIMEOUT_SECONDS") * 1000)
             ctx.on("close", lambda _c, a=acc: self._on_closed(a))
-            # profile có thể khôi phục nhiều tab cũ — chỉ giữ 1 tab
-            for p in list(ctx.pages)[1:]:
+            # Giữ đúng 1 tab, đưa về about:blank (sẵn sàng làm keeper)
+            pages = list(ctx.pages)
+            for p in pages[1:]:
                 try:
                     await p.close()
+                except Exception:
+                    pass
+            if pages:
+                try:
+                    if pages[0].url not in ("about:blank", ""):
+                        await pages[0].goto("about:blank")
                 except Exception:
                     pass
             self._contexts[acc] = ctx
@@ -204,7 +237,6 @@ class BrowserManager:
             return ctx
 
     def _on_closed(self, acc):
-        """Trình duyệt bị user tắt tay hoặc crash (stop_account đã pop trước nên không vào đây)."""
         self._leased.pop(acc, None)
         self._keepers.pop(acc, None)
         if self._contexts.pop(acc, None) is not None:
@@ -212,33 +244,36 @@ class BrowserManager:
 
     # ------------------------------------------------------------ tab lease
     async def new_page(self, acc: str) -> Page:
-        """Dùng lại tab đang rảnh (không phải keeper) thay vì mở thêm cửa sổ.
+        """Lấy tab đang rảnh (không phải keeper) để dùng, hoặc tạo tab mới.
         Tab được trả lại khi caller page.close().
 
-        Đảm bảo còn ít nhất 1 tab khác giữ browser sống: keeper (nếu có) hoặc tab trống.
+        Luôn đảm bảo có keeper tồn tại → process camoufox không chết khi caller đóng tab cuối.
+        KHÔNG tạo placeholder tab (chỉ dựa vào keeper).
         """
         ctx = self._contexts.get(acc) or await self.start_account(acc)
         async with self._lease_lock(acc):
             leased = self._leased.setdefault(acc, set())
+
+            # Đảm bảo keeper tồn tại trước (ưu tiên tái dụng about:blank sẵn có → tránh mở thêm cửa sổ)
             keeper = self._keepers.get(acc)
-            # Tab rảnh: không leased, không phải keeper, chưa closed
+            has_keeper = keeper is not None and not keeper.is_closed()
+            if not has_keeper:
+                keeper = await self._ensure_keeper(acc, ctx)
+
+            # Tìm tab rảnh (không phải keeper, không leased, chưa closed)
             page = next((p for p in ctx.pages
                          if p is not keeper and p not in leased and not p.is_closed()), None)
+
             if page is None:
+                # Không có tab rảnh → tạo tab mới
+                # (nếu Camoufox vẫn mở cửa sổ mới, ta không thể tránh trong Playwright API)
                 page = await ctx.new_page()
-            # Đảm bảo còn tab khác giữ process (keeper hoặc tab trống)
-            has_keeper = keeper is not None and not keeper.is_closed()
-            has_other_free = any(p is not page and p not in leased and not p.is_closed()
-                                 for p in ctx.pages)
-            if not has_keeper and not has_other_free:
-                await ctx.new_page()
+
             leased.add(page)
 
         def release(p, a=acc, ls=leased):
             ls.discard(p)
             self._touch(a)
-            # Tab giữ chỗ vừa lộ ra sau khi tab làm việc đóng → đưa tab làm việc còn lại lên trước,
-            # để tab trống luôn nằm ở nền (nếu acc đang giữ tab newfeed chạy suốt session chẳng hạn).
             try:
                 if self._contexts.get(a) is not None:
                     other = next((q for q in ls if not q.is_closed()), None)
