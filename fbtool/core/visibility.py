@@ -17,7 +17,7 @@ async def _look_for_comment(mgr, checker, job: dict, want_shot) -> tuple[str, st
     cid = job.get("comment_id")
     method = "id" if cid else "text"
     tag = f"job{job['id']}_check_by_{checker}"
-    page = await mgr.browser.new_page(checker)
+    page = await mgr.browser.get_page(checker)
     try:
         await fb.goto(page, job["comment_permalink"] if cid and job.get("comment_permalink") else job["post_url"])
         await asyncio.sleep(2)
@@ -46,10 +46,7 @@ async def _look_for_comment(mgr, checker, job: dict, want_shot) -> tuple[str, st
         shot = await fb.screenshot(page, tag) if want_shot(result) else None
         return result, shot, None, method
     finally:
-        try:
-            await page.close()
-        except Exception:
-            pass
+        pass  # KHÔNG đóng page — page dùng chung
 
 
 async def run_visibility(mgr, checker, task):

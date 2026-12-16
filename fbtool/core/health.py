@@ -29,7 +29,7 @@ async def _profile_name(page) -> str | None:
 
 async def _check_steps(mgr, acc, steps):
     """Trả (result, step_failed, evidence, screenshot)."""
-    page = await mgr.browser.new_page(acc)
+    page = await mgr.browser.get_page(acc)
     try:
         for step in steps:
             await fb.goto(page, STEP_URLS[step])
@@ -51,11 +51,7 @@ async def _check_steps(mgr, acc, steps):
                     db.update_acc(acc, fb_name=name)
         return "healthy", None, None, None
     finally:
-        try:
-            await page.close()
-        except Exception:
-            pass
-
+        pass  # KHÔNG đóng page — page dùng chung cho mọi thao tác
 
 async def run(mgr, acc, trigger, steps, reschedule=True):
     if acc not in mgr.rt:

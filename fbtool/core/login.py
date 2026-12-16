@@ -22,20 +22,16 @@ def mode(acc) -> str | None:
 
 
 async def _hold_window(mgr, acc, timeout_minutes: int, create_profile: bool) -> bool:
-    """Mở 1 tab Facebook, chờ người dùng đóng tab (hoặc hết giờ). True nếu acc vẫn còn & tool chưa tắt."""
+    """Mở cửa sổ Facebook, chờ người dùng đóng (hoặc hết giờ). True nếu acc vẫn còn & tool chưa tắt."""
     await mgr.browser.start_account(acc, create_profile=create_profile)
-    page = await mgr.browser.new_page(acc)
+    page = await mgr.browser.get_page(acc)
     closed = asyncio.Event()
-    page.on("close", lambda _p: closed.set())
+    page.once("close", lambda _p: closed.set())
     await fb.goto(page, "https://www.facebook.com/")
     try:
         await asyncio.wait_for(closed.wait(), timeout=timeout_minutes * 60)
     except asyncio.TimeoutError:
-        ev.warn("account", f"cửa sổ mở quá {timeout_minutes} phút — tự đóng để job tiếp tục", account=acc)
-        try:
-            await page.close()
-        except Exception:
-            pass
+        ev.warn("account", f"cửa sổ mở quá {timeout_minutes} phút — tiếp tục job", account=acc)
     return acc in mgr.rt and not mgr.shutting_down
 
 

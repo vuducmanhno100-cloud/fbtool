@@ -40,19 +40,17 @@ class JobCtx:
 @dataclass
 class AccountRuntime:
     acc: str
-    comment_queue: asyncio.PriorityQueue          # đổi từ asyncio.Queue → PriorityQueue
+    comment_queue: asyncio.PriorityQueue
     bg_queue: asyncio.Queue
     page_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    health_lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # MỚI: health chạy song song với job
     in_queue: set = field(default_factory=set)
     bg_waiting: bool = False
     pending_health: bool = False
     current: JobCtx | None = None
     job_task: asyncio.Task | None = None
     tasks: list = field(default_factory=list)
-    resting: bool = False                          # đang trong giờ nghỉ 15–20 phút
-    feed_page: Page | None = None                  # tab newfeed giữ suốt session để cuộn liên tục
-
+    resting: bool = False
+    
 def is_network_error(exc) -> bool:
     if isinstance(exc, (PlaywrightTimeout, asyncio.TimeoutError, TimeoutError)):
         return True
@@ -449,10 +447,6 @@ class Manager:
             now = time.monotonic()
             now_dt = datetime.now()
 
-            # ── Tạm dừng / bị chặn: đóng tab newfeed đang giữ, nhả trình duyệt cho việc khác ──
-            if rt.feed_page is not None and (self.is_paused(acc) or self.is_blocked(acc)):
-                await self._close_feed_page(rt)
-
             # ── Đang nghỉ giữa 2 session ──
             if rest_until and now_dt < rest_until:
                 await asyncio.sleep(5)
@@ -464,21 +458,14 @@ class Manager:
                 self.refill(acc)
 
             # ── Bắt đầu session nếu chưa có ──
-            if scan_enabled and session_end is None and not rt.resting:
+            if (scan_enabled and session_end is None and not rt.resting
+                    and not self.is_paused(acc) and not self.is_blocked(acc)):
                 duration = random.uniform(*config.get("NEWSFEED_SESSION_MINUTES_RANGE")) * 60
                 session_end = now + duration
                 ev.info("auto", f"bắt đầu session newfeed {duration/60:.1f} phút", account=acc)
-                # Mở tab keeper (about:blank) ngay khi session bắt đầu — giữ process camoufox sống
-                # suốt session và cả lúc nghỉ (khi tab feed đóng). Acc bị block/pause thì không mở.
-                if not self.is_blocked(acc) and not self.is_paused(acc):
-                    try:
-                        await self.browser.ensure_keeper(acc)
-                    except Exception as e:
-                        ev.warn("auto", f"không mở được tab keeper: {e}", account=acc)
 
             # ── Hết session → nghỉ + clear queue ──
             if session_end is not None and now >= session_end:
-                await self._close_feed_page(rt)
                 rest_min = random.uniform(*config.get("NEWSFEED_REST_MINUTES_RANGE"))
                 rest_until = datetime.now() + timedelta(minutes=rest_min)
                 session_end = None
@@ -486,14 +473,11 @@ class Manager:
                 while not rt.comment_queue.empty():
                     rt.comment_queue.get_nowait()
                 rt.in_queue.clear()
-                ev.info("auto", f"nghỉ {rest_min:.1f} phút (queue đã clear, browser sẽ tự đóng sau 3 phút)",
-                        account=acc)
+                ev.info("auto", f"nghỉ {rest_min:.1f} phút (queue đã clear)", account=acc)
                 continue
 
-            # ── Đủ delay giữa 2 comment chưa? ──
             can_comment = now >= next_comment_time
 
-            # ── Pop job (chỉ khi đủ delay + không bị pause/block) ──
             job_id = None
             if can_comment and not rt.resting and not self.is_paused(acc) and not self.is_blocked(acc):
                 try:
@@ -512,7 +496,6 @@ class Manager:
                     self.refill(acc)
                     continue
 
-                # Check 6h — bài quá cũ thì fail, pop tiếp
                 if job.get("post_time"):
                     pt = db.parse(job["post_time"])
                     if pt:
@@ -531,7 +514,7 @@ class Manager:
                     if self.shutting_down or acc not in self.rt:
                         break
                     if self.is_paused(acc):
-                        if job_id not in rt.in_queue:    # tránh duplicate khi pause/resume nhiều lần
+                        if job_id not in rt.in_queue:
                             prio = db.get_job(job_id)["priority"] or 0
                             rt.comment_queue.put_nowait((-prio, job_id))
                             rt.in_queue.add(job_id)
@@ -548,7 +531,6 @@ class Manager:
                             raise
                         finally:
                             rt.job_task = None
-                # Delay ngẫu nhiên 400–600s trước comment tiếp theo
                 lo, hi = config.get("AUTO_COMMENT_INTERVAL_RANGE")
                 next_comment_time = time.monotonic() + random.uniform(lo, hi)
                 self.refill(acc)
@@ -562,42 +544,41 @@ class Manager:
                 await asyncio.sleep(1)
 
     async def _scan_newfeed_chunk(self, rt: AccountRuntime):
-        """Cuộn newfeed liên tục trong suốt session, extract posts, tạo job cho bài match (atomic claim URL).
-        Tab newfeed được giữ lại giữa các lần quét (rt.feed_page) để không tải lại từ đầu feed và
-        không đóng trình duyệt sau mỗi lần quét."""
+        """Cuộn newfeed trên page duy nhất của acc, extract posts, tạo job cho bài match."""
         acc = rt.acc
         rules = db.list_keywords(only_enabled=True, account=acc)
         if not rules:
-            # Chưa có từ khóa nào thì không cần giữ trình duyệt mở chỉ để cuộn newfeed.
-            # Không giữ page_lock lúc chờ để job thủ công không bị chặn.
-            if rt.feed_page is not None:
-                await self._close_feed_page(rt)
+            if not getattr(rt, "_no_rules_logged", False):
+                ev.warn("auto", "chưa có từ khóa nào (tab 'Từ khóa') — không quét newfeed", account=acc)
+                rt._no_rules_logged = True
             await asyncio.sleep(1)
             return
+        rt._no_rules_logged = False
+
+        # Log chẩn đoán (throttle 30s) trước khi vào page_lock
+        now_mono = time.monotonic()
+        if now_mono - getattr(rt, "_last_enter_log", 0) > 30:
+            rt._last_enter_log = now_mono
+            ev.info("auto", "scan newfeed: chờ page_lock", account=acc)
+
         async with rt.page_lock:
             if self.shutting_down or acc not in self.rt:
                 return
             if self.is_paused(acc) or self.is_blocked(acc) or rt.resting:
                 return
-            page = rt.feed_page
             try:
-                is_closed = page is None or page.is_closed()
-            except Exception:
-                is_closed = True
-            fresh = is_closed
-            if fresh:
-                rt.feed_page = None
-                page = await self.browser.new_page(acc)
-                rt.feed_page = page
+                page = await self.browser.get_page(acc)
+            except Exception as e:
+                ev.error("auto", f"không mở được trình duyệt: {e}", account=acc)
+                return
             try:
-                if fresh:
+                # Nếu page không phải newfeed (job/health vừa chạy xong đã navigate đi) → goto lại
+                if not fb.is_newfeed(page.url):
                     await fb.goto(page, "https://www.facebook.com/")
                     await asyncio.sleep(2)
-                # Kiểm tra mỗi lần quét (không chỉ lần mở đầu): tab đang cuộn có thể bị chuyển sang login/checkpoint.
                 kind = fb.url_kind(page.url)
                 if kind:
                     ev.warn("auto", f"newfeed redirect {kind} — tắt acc", account=acc)
-                    await self._close_feed_page(rt)
                     await self.disable_account(acc, kind, f"newfeed redirect {page.url}")
                     return
 
@@ -606,21 +587,30 @@ class Manager:
                 posts = await fb.extract_posts_from_newfeed(page, max_posts=15)
 
                 created = 0
+                stats = {"no_time": 0, "too_old": 0, "no_kw": 0, "low_like": 0, "dup_url": 0}
+                max_age_min = config.get("NEWSFEED_MAX_AGE_HOURS") * 60
+                min_likes = config.get("NEWSFEED_MIN_LIKES")
                 for post in posts:
                     time_ago = post.get("time_ago_min")
-                    if time_ago is None or time_ago >= config.get("NEWSFEED_MAX_AGE_HOURS") * 60:
-                        continue  # quá 6h hoặc không rõ thời gian
+                    if time_ago is None:
+                        stats["no_time"] += 1
+                        continue
+                    if time_ago >= max_age_min:
+                        stats["too_old"] += 1
+                        continue
                     rule = match_keyword(post["text"], rules)
                     if not rule:
+                        stats["no_kw"] += 1
                         continue
 
                     like_count = post.get("like_count", 0)
                     is_pot = is_potential(like_count, time_ago)
-                    if like_count < config.get("NEWSFEED_MIN_LIKES") and not is_pot:
+                    if like_count < min_likes and not is_pot:
+                        stats["low_like"] += 1
                         continue
 
-                    # Atomic claim — 2 acc chạy cùng lúc chỉ 1 acc thắng
                     if not db.mark_url_commented(post["post_url"], acc):
+                        stats["dup_url"] += 1
                         continue
 
                     if is_pot:
@@ -637,7 +627,7 @@ class Manager:
                         )
                         db.update_commented_url_job(post["post_url"], job_id)
                     except Exception:
-                        db.unmark_url(post["post_url"])  # rollback claim
+                        db.unmark_url(post["post_url"])
                         raise
                     created += 1
                     ev.info("auto",
@@ -646,20 +636,22 @@ class Manager:
                             f"{'POTENTIAL' if is_pot else 'normal'})",
                             account=acc, job_id=job_id)
 
+                if now_mono - getattr(rt, "_last_scan_log", 0) > 30:
+                    rt._last_scan_log = now_mono
+                    if not posts:
+                        ev.warn("auto", "quét newfeed: 0 bài — selector FB có thể đã đổi hoặc feed chưa load",
+                                account=acc)
+                    else:
+                        ev.info("auto",
+                                f"quét {len(posts)} bài: tạo={created} · skip: "
+                                f"không rõ giờ={stats['no_time']}, cũ>{config.get('NEWSFEED_MAX_AGE_HOURS')}h={stats['too_old']}, "
+                                f"không khớp kw={stats['no_kw']}, ít like(<{min_likes})={stats['low_like']}, "
+                                f"trùng URL={stats['dup_url']}", account=acc)
+
                 if created:
                     self.refill(acc)
             except Exception as e:
                 ev.error("auto", f"scan newfeed lỗi: {e}", account=acc)
-                # Tab lỗi/đã chết → bỏ để lần sau mở tab mới, tránh kẹt session với tab hỏng.
-                await self._close_feed_page(rt)
-
-    async def _close_feed_page(self, rt: AccountRuntime):
-        page, rt.feed_page = rt.feed_page, None
-        if page is not None:
-            try:
-                await page.close()
-            except Exception:
-                pass
     async def _bg_worker(self, rt: AccountRuntime):
         acc = rt.acc
         await self.ready.wait()
@@ -668,39 +660,30 @@ class Manager:
             try:
                 if self.is_blocked(acc) and task["type"] != "health":
                     continue
-                if task["type"] == "health":
-                    # Health chạy SONG SONG với job: không dùng page_lock, không set bg_waiting
-                    # (job không chờ health; health mở tab riêng trong cùng cửa sổ acc).
-                    async with rt.health_lock:
-                        if self.shutting_down or acc not in self.rt:
-                            break
-                        if self.is_paused(acc):
-                            continue
+                rt.bg_waiting = True
+                async with rt.page_lock:
+                    rt.bg_waiting = False
+                    if self.shutting_down or acc not in self.rt:
+                        break
+                    if self.is_paused(acc):
+                        if task["type"] == "visibility":
+                            db.update_job(task["job_id"], visibility=task.get("prev", "pending"))
+                        continue
+                    if task["type"] == "health":
                         await health.run(self, acc, task["trigger"], task["steps"],
                                          reschedule=task.get("reschedule", True))
-                else:
-                    rt.bg_waiting = True
-                    async with rt.page_lock:
-                        rt.bg_waiting = False
-                        if self.shutting_down or acc not in self.rt:
-                            break
-                        if self.is_paused(acc):
-                            if task["type"] == "visibility":
-                                db.update_job(task["job_id"], visibility=task.get("prev", "pending"))
-                            continue
-                        if task["type"] == "visibility":
-                            await visibility.run_visibility(self, acc, task)
-                        elif task["type"] == "cross":
-                            await visibility.run_cross_check(self, acc, task["target"])
-                        elif task["type"] == "group_scan":
-                            await self._run_group_scan(acc, task["watcher_id"])
+                    elif task["type"] == "visibility":
+                        await visibility.run_visibility(self, acc, task)
+                    elif task["type"] == "cross":
+                        await visibility.run_cross_check(self, acc, task["target"])
+                    elif task["type"] == "group_scan":
+                        await self._run_group_scan(acc, task["watcher_id"])
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 ev.error("system", f"bg task {task['type']} lỗi: {e}", account=acc)
             finally:
                 rt.bg_waiting = False
-                # reset sau khi chạy xong để scheduler không đẩy thêm check trùng lúc đang chạy
                 if task["type"] == "health":
                     rt.pending_health = False
     async def ensure_fresh_health(self, acc):
@@ -730,7 +713,7 @@ class Manager:
         shot = None
         sniffer = None
         try:
-            page = await self.browser.new_page(acc)
+            page = await self.browser.get_page(acc)
             await fb.goto(page, job["post_url"])
             await self._job_step(ctx, "a. mở bài viết / reel")
             kind = fb.url_kind(page.url)
@@ -845,16 +828,12 @@ class Manager:
                 self._finish(job_id, "failed", err[:500], shot)
         finally:
             rt.current = None
-            if sniffer is not None:  # tab có thể được dùng lại cho việc khác → gỡ bộ bắt phản hồi
+            if sniffer is not None:
                 try:
                     page.remove_listener("response", sniffer)
                 except Exception:
                     pass
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
+            # KHÔNG đóng page — page được dùng lại cho job/health/feed sau
 
     @staticmethod
     def _requeue_paused(job_id, acc):
@@ -931,7 +910,7 @@ class Manager:
 
         page = None
         try:
-            page = await self.browser.new_page(acc)
+            page = await self.browser.get_page(acc)
             await fb.goto(page, w["group_url"])
             await self.step_pause()
 
@@ -1024,11 +1003,7 @@ class Manager:
                 last_scan_result=f"error: {e}"[:200],
             )
         finally:
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:
-                    pass
+            pass
     # ------------------------------------------------------------- scheduler
     
     async def _scheduler(self):

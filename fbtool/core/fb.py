@@ -64,9 +64,14 @@ def key_fragment(text: str, limit: int = 80) -> str:
     return max(lines, key=len, default="")[:limit]
 
 
-def is_reel(url: str) -> bool:
+def is_newfeed(url: str) -> bool:
+    """URL có phải newfeed facebook (trang chủ) không."""
+    if not url:
+        return False
     u = urlparse(url)
-    return u.path.lower().startswith(("/reel/", "/reels/")) or (u.hostname or "").lower().endswith("fb.watch")
+    if (u.hostname or "").lower() not in ("facebook.com", "www.facebook.com", "m.facebook.com"):
+        return False
+    return u.path in ("", "/")
 
 
 def url_kind(url: str) -> str | None:
