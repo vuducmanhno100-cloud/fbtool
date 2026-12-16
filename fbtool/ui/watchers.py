@@ -1,4 +1,4 @@
-"""Bảng nhóm theo dõi + dialog thêm/sửa."""
+"""Bảng nhóm theo dõi + dialog thêm/sửa (per-account filter)."""
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -28,8 +28,8 @@ class WatchersView(ttk.Frame):
         ], height=8)
         self.tree.container.pack(fill="both", expand=True)
 
-    def refresh(self):
-        list_ = self.svc.watchers()
+    def refresh(self, account=None):
+        list_ = self.svc.watchers(account=account)
         self.rows = {str(w["id"]): w for w in list_}
         out = []
         for w in list_:
@@ -48,7 +48,7 @@ class WatchersView(ttk.Frame):
         return self.rows.get(sel[0]) if sel else None
 
     def add_watcher(self):
-        WatcherDialog(self, self, None)
+        WatcherDialog(self, self, None, default_account=self.app.current_account)
 
     def edit_selected(self):
         w = self._selected()
@@ -65,7 +65,7 @@ class WatchersView(ttk.Frame):
 
 
 class WatcherDialog(_Dialog):
-    def __init__(self, parent, view: WatchersView, watcher: dict | None):
+    def __init__(self, parent, view: WatchersView, watcher: dict | None, default_account: str | None = None):
         super().__init__(parent, "Sửa nhóm" if watcher else "Thêm nhóm")
         self.view, self.watcher = view, watcher
         b = self.body
@@ -83,6 +83,8 @@ class WatcherDialog(_Dialog):
         self.acc.grid(row=1, column=1, sticky="w", pady=4)
         if watcher:
             self.acc.set(watcher["account"])
+        elif default_account:
+            self.acc.set(default_account)
         elif view.svc.accounts():
             self.acc.current(0)
 

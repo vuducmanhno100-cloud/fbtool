@@ -5,10 +5,11 @@ import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta
+from typing import Callable
 
 from .. import config
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -16,7 +17,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     account TEXT NOT NULL,
     post_url TEXT NOT NULL,
     comment_text TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'queued',   -- queued/running/done/failed/uncertain/cancelled
+    status TEXT NOT NULL DEFAULT 'queued',
     submit_attempted_at TIMESTAMP,
     comment_permalink TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -73,17 +74,16 @@ CREATE TABLE IF NOT EXISTS cross_checks (
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
-# Migration theo PRAGMA user_version: MIGRATIONS[n] nâng DB từ version n lên n+1.
-MIGRATIONS: dict[int, str] = {
-    1: "ALTER TABLE accounts_status ADD COLUMN fb_name TEXT;",  # tên Facebook hiển thị thay cho acc1, acc2...
-    2: "ALTER TABLE jobs ADD COLUMN verify_at TIMESTAMP;",  # lúc kiểm tra lại comment (sau khi đăng N phút)
+MIGRATIONS: dict[int, "str | Callable"] = {
+    1: "ALTER TABLE accounts_status ADD COLUMN fb_name TEXT;",
+    2: "ALTER TABLE jobs ADD COLUMN verify_at TIMESTAMP;",
     3: """
         ALTER TABLE jobs ADD COLUMN comment_id TEXT;
         CREATE TABLE IF NOT EXISTS comment_checks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             job_id INTEGER NOT NULL, checker TEXT NOT NULL,
-            result TEXT NOT NULL,          -- visible / hidden / unverified
-            method TEXT,                   -- id (theo comment_id) / text (theo nội dung, kém chắc chắn hơn)
+            result TEXT NOT NULL,
+            method TEXT,
             note TEXT, screenshot TEXT, checked_at TIMESTAMP NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_cc_job ON comment_checks(job_id, checker);
@@ -151,8 +151,6 @@ MIGRATIONS[5] = """
     );
     CREATE INDEX IF NOT EXISTS idx_commented_urls_account ON commented_urls(account, post_url);
 """
-# MIGRATIONS[5] đã tạo commented_urls với UNIQUE(post_url, account) → 2 acc vẫn comment
-# trùng được. Migration 6 rebuild bảng với UNIQUE(post_url) + giữ dữ liệu cũ (nếu có).
 MIGRATIONS[6] = """
     CREATE TABLE IF NOT EXISTS commented_urls_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,6 +165,35 @@ MIGRATIONS[6] = """
     ALTER TABLE commented_urls_new RENAME TO commented_urls;
     CREATE INDEX IF NOT EXISTS idx_commented_urls_account ON commented_urls(account, post_url);
 """
+
+
+def _migrate_7(conn: sqlite3.Connection, default_account: str):
+    """Migration v7→v8: keyword_rules thêm account + UNIQUE(account, keyword).
+    Keyword cũ → gán hết vào default_account (acc đầu tiên trong config)."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS keyword_rules_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            comment_text TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            priority INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL,
+            UNIQUE(account, keyword)
+        );
+    """)
+    conn.execute("""
+        INSERT OR IGNORE INTO keyword_rules_new (account, keyword, comment_text, enabled, priority, created_at)
+        SELECT ?, keyword, comment_text, enabled, priority, created_at FROM keyword_rules
+    """, (default_account,))
+    conn.executescript("""
+        DROP TABLE keyword_rules;
+        ALTER TABLE keyword_rules_new RENAME TO keyword_rules;
+        CREATE INDEX IF NOT EXISTS idx_keyword_enabled ON keyword_rules(account, enabled, priority DESC);
+    """)
+
+MIGRATIONS[7] = _migrate_7
+
 
 _conn: sqlite3.Connection | None = None
 _lock = threading.RLock()
@@ -195,12 +222,16 @@ def parse(s: str | None) -> datetime | None:
     return None
 
 
-def _apply_schema(conn: sqlite3.Connection):
+def _apply_schema(conn: sqlite3.Connection, default_account: str = "acc1"):
     conn.executescript(SCHEMA)
     ver = conn.execute("PRAGMA user_version").fetchone()[0]
     while ver < SCHEMA_VERSION:
         if ver in MIGRATIONS:
-            conn.executescript(MIGRATIONS[ver])
+            m = MIGRATIONS[ver]
+            if callable(m):
+                m(conn, default_account)
+            else:
+                conn.executescript(m)
         ver += 1
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -212,7 +243,7 @@ def build_seed(path: str):
         os.remove(path)
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-    _apply_schema(conn)
+    _apply_schema(conn, default_account="acc1")
     conn.commit()
     conn.execute("VACUUM")
     conn.close()
@@ -227,12 +258,13 @@ def init():
     conn = sqlite3.connect(config.DB_PATH, check_same_thread=False, isolation_level=None, timeout=10)
     conn.row_factory = sqlite3.Row
     if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
-        # bật INCREMENTAL để sau khi xóa dữ liệu cũ trả lại dung lượng cho ổ đĩa (cần VACUUM 1 lần để đổi chế độ)
         conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         conn.execute("VACUUM")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    _apply_schema(conn)
+    accs = config.accounts()
+    default_acc = accs[0] if accs else "acc1"
+    _apply_schema(conn, default_account=default_acc)
     with _lock:
         _conn = conn
 
@@ -262,14 +294,12 @@ def q1(sql, params=()):
 
 
 def x(sql, params=()):
-    """Execute (autocommit). INSERT trả lastrowid, còn lại trả rowcount."""
     with _lock:
         cur = _c().execute(sql, params)
         return cur.lastrowid if sql.lstrip().upper().startswith("INSERT") else cur.rowcount
 
 
 def backup_to(path: str):
-    """Bản sao nhất quán (gồm cả phần còn trong WAL) cho Export."""
     dst = sqlite3.connect(path)
     try:
         with _lock:
@@ -279,7 +309,6 @@ def backup_to(path: str):
 
 
 def prune(hours: int) -> dict:
-    """Xóa dữ liệu quá `hours` giờ (giữ job còn chờ / đang chạy / đang được kiểm tra), rồi trả dung lượng cho ổ đĩa."""
     cutoff = ts(datetime.now() - timedelta(hours=hours))
     old_jobs = "SELECT id FROM jobs WHERE status IN ('done','failed','cancelled','uncertain') " \
                "AND visibility != 'checking' AND COALESCE(finished_at, created_at) < ?"
@@ -291,13 +320,12 @@ def prune(hours: int) -> dict:
         "cross": x("DELETE FROM cross_checks WHERE created_at < ?", (cutoff,)),
     }
     with _lock:
-        _c().execute("PRAGMA incremental_vacuum")        # trả trang trống cho ổ đĩa (có thể ghi vào WAL)
-        _c().execute("PRAGMA wal_checkpoint(TRUNCATE)")  # gộp WAL vào DB sau cùng, file -wal về 0
+        _c().execute("PRAGMA incremental_vacuum")
+        _c().execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return n
 
 
 def referenced_screenshots() -> set[str]:
-    """Ảnh đang được dùng làm bằng chứng của acc — không xóa dù đã cũ."""
     return {r["evidence_screenshot"] for r in q("SELECT evidence_screenshot FROM accounts_status "
                                                 "WHERE evidence_screenshot IS NOT NULL")}
 
@@ -316,8 +344,6 @@ def meta_set(key, value):
 def create_job(account, post_url, comment_text, not_before=None, priority=None,
                like_count=None, time_ago_min=None, post_time=None, is_potential=False,
                source="manual") -> int:
-    """priority=None → tự tính theo source: manual=MANUAL_JOB_PRIORITY, còn lại=0.
-    Truyền priority rõ ràng (vd newfeed scan) thì dùng giá trị đó."""
     if priority is None:
         priority = config.get("MANUAL_JOB_PRIORITY") if source == "manual" else 0
     return x("""INSERT INTO jobs(account,post_url,comment_text,status,not_before,created_at,
@@ -325,6 +351,8 @@ def create_job(account, post_url, comment_text, not_before=None, priority=None,
                 VALUES(?,?,?,'queued',?,?,?,?,?,?,?,?)""",
              (account, post_url, comment_text, not_before, now(), priority,
               like_count, time_ago_min, post_time, 1 if is_potential else 0, source))
+
+
 def get_job(job_id):
     return q1("SELECT * FROM jobs WHERE id=?", (job_id,))
 
@@ -337,7 +365,6 @@ def update_job(job_id, **fields):
 
 
 def cancel_job(job_id, reason) -> bool:
-    # chỉ hủy job còn queued, không đụng job vừa chuyển sang running
     return x("UPDATE jobs SET status='cancelled', error=?, finished_at=? WHERE id=? AND status='queued'",
              (reason, now(), job_id)) > 0
 
@@ -366,6 +393,7 @@ def queued_ready(account, limit):
                 ORDER BY priority DESC, created_at, id LIMIT ?""",
              (account, now(), limit))
 
+
 def list_jobs(limit=100, account=None, status=None):
     sql, p = "SELECT * FROM jobs WHERE 1=1", []
     if account:
@@ -386,7 +414,6 @@ def latest_done_job(account, hours=24):
 
 
 def close_running_jobs(account=None, reason="interrupted by restart") -> tuple[int, int]:
-    """Job đang running bị ngắt: chưa submit → failed (gửi lại an toàn), đã submit → uncertain."""
     t = now()
     where, p = "status='running'", []
     if account:
@@ -400,10 +427,8 @@ def close_running_jobs(account=None, reason="interrupted by restart") -> tuple[i
 
 
 def recover_jobs():
-    """Chạy lúc khởi động, trước khi start worker."""
     failed, uncertain = close_running_jobs()
     queued = q1("SELECT COUNT(*) c FROM jobs WHERE status='queued'")["c"]
-    # lượt kiểm tra bị ngắt giữa chừng → trả về hàng đợi (giữ trạng thái "nghi bị ẩn" nếu đã có acc không thấy)
     x("""UPDATE jobs SET visibility = CASE WHEN EXISTS (SELECT 1 FROM comment_checks c WHERE c.job_id = jobs.id
          AND c.result = 'hidden') THEN 'suspect' ELSE 'pending' END WHERE visibility = 'checking'""")
     x("""UPDATE jobs SET visibility='unverified' WHERE status IN ('done','uncertain')
@@ -412,7 +437,6 @@ def recover_jobs():
 
 
 def verify_pool(within_hours: int) -> list[dict]:
-    """Comment đủ tuổi để kiểm tra (verify_at đã tới), chưa có kết luận cuối, đăng trong `within_hours` giờ."""
     since = ts(datetime.now() - timedelta(hours=within_hours))
     return q("""SELECT * FROM jobs WHERE status IN ('done','uncertain') AND visibility IN ('pending','suspect')
                 AND verify_at IS NOT NULL AND verify_at <= ? AND finished_at > ? ORDER BY verify_at""",
@@ -429,7 +453,6 @@ def comment_checks(job_id) -> list[dict]:
 
 
 def checkers_of(job_ids: list[int]) -> dict[int, set[str]]:
-    """{job_id: {acc đã kiểm tra}} — 1 acc không kiểm tra lại cùng 1 comment."""
     if not job_ids:
         return {}
     marks = ",".join("?" * len(job_ids))
@@ -461,7 +484,6 @@ def update_acc(account, **fields):
 
 
 def label(account) -> str:
-    """Tên hiển thị của acc: tên tự đặt > tên Facebook > mã acc."""
     return config.account_raw(account).get("display_name") or get_acc(account).get("fb_name") or account
 
 
@@ -503,28 +525,42 @@ def add_event(level, category, message, account=None, job_id=None, screenshot=No
              (level, category, account, job_id, message, screenshot, now()))
 
 
-def events_since(since_id, limit=200):
+def events_since(since_id, limit=200, account=None):
+    if account:
+        return q("SELECT * FROM events WHERE id>? AND (account=? OR account IS NULL) ORDER BY id LIMIT ?",
+                 (since_id, account, limit))
     return q("SELECT * FROM events WHERE id>? ORDER BY id LIMIT ?", (since_id, limit))
 
 
-def recent_events(limit=200):
+def recent_events(limit=200, account=None):
+    if account:
+        return list(reversed(q("SELECT * FROM events WHERE account=? OR account IS NULL ORDER BY id DESC LIMIT ?",
+                               (account, limit))))
     return list(reversed(q("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,))))
+
+
 # ══════════════════════════════════════════════════════════════
-# AUTO COMMENT — keyword_rules
+# AUTO COMMENT — keyword_rules (per-account)
 # ══════════════════════════════════════════════════════════════
-def create_keyword(keyword, comment_text, priority=0, enabled=True) -> int:
-    return x("INSERT INTO keyword_rules(keyword,comment_text,priority,enabled,created_at) "
-             "VALUES(?,?,?,?,?)",
-             (keyword.strip(), comment_text.strip(), int(priority),
+def create_keyword(account, keyword, comment_text, priority=0, enabled=True) -> int:
+    return x("INSERT INTO keyword_rules(account,keyword,comment_text,priority,enabled,created_at) "
+             "VALUES(?,?,?,?,?,?)",
+             (account, keyword.strip(), comment_text.strip(), int(priority),
               1 if enabled else 0, now()))
 
 
-def list_keywords(only_enabled=False):
-    sql = "SELECT * FROM keyword_rules"
+def list_keywords(only_enabled=False, account=None):
+    sql, p = "SELECT * FROM keyword_rules", []
+    conds = []
     if only_enabled:
-        sql += " WHERE enabled=1"
+        conds.append("enabled=1")
+    if account:
+        conds.append("account=?")
+        p.append(account)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
     sql += " ORDER BY priority DESC, id DESC"
-    return q(sql)
+    return q(sql, p)
 
 
 def get_keyword(kid):
@@ -545,7 +581,7 @@ def delete_keyword(kid):
 
 
 # ══════════════════════════════════════════════════════════════
-# AUTO COMMENT — group_watchers
+# AUTO COMMENT — group_watchers (per-account, DB đã có account)
 # ══════════════════════════════════════════════════════════════
 def create_watcher(group_url, account, interval_minutes=30, max_scrolls=5) -> int:
     next_at = ts(datetime.now() + timedelta(minutes=interval_minutes))
@@ -555,7 +591,9 @@ def create_watcher(group_url, account, interval_minutes=30, max_scrolls=5) -> in
               int(max_scrolls), next_at, now()))
 
 
-def list_watchers():
+def list_watchers(account=None):
+    if account:
+        return q("SELECT * FROM group_watchers WHERE account=? ORDER BY id DESC", (account,))
     return q("SELECT * FROM group_watchers ORDER BY id DESC")
 
 
@@ -586,8 +624,6 @@ def due_watchers():
 # AUTO COMMENT — seen_posts
 # ══════════════════════════════════════════════════════════════
 def try_mark_seen(post_id, group_url, post_url, excerpt, account) -> bool:
-    """INSERT OR IGNORE — dùng cur.rowcount > 0 (không dùng lastrowid).
-    Dùng _c() để raise DBClosed nếu DB đóng (nhất quán với các function khác)."""
     with _lock:
         cur = _c().execute(
             """INSERT OR IGNORE INTO seen_posts
@@ -596,6 +632,7 @@ def try_mark_seen(post_id, group_url, post_url, excerpt, account) -> bool:
             (post_id, group_url, post_url, excerpt, account, now()),
         )
         return cur.rowcount > 0
+
 
 def update_seen_post(post_id, **fields):
     if not fields:
@@ -623,14 +660,12 @@ def cleanup_seen_posts(days=60):
 # AUTO COMMENT — counters
 # ══════════════════════════════════════════════════════════════
 def count_comments_today_account(account) -> int:
-    """Số comment done hôm nay của acc (tất cả nguồn — manual + auto)."""
     return q1("""SELECT COUNT(*) c FROM jobs
                  WHERE account=? AND status='done'
                  AND DATE(finished_at) = DATE('now','localtime')""", (account,))["c"]
 
 
 def count_comments_today_group(group_url) -> int:
-    """Số comment done hôm nay liên quan group (chỉ auto, join seen_posts)."""
     return q1("""SELECT COUNT(*) c FROM seen_posts sp
                  JOIN jobs j ON j.id = sp.job_id
                  WHERE sp.group_url=? AND j.status='done'
@@ -643,9 +678,9 @@ def next_scheduled_time(account) -> datetime | None:
               FROM jobs WHERE account=? AND status IN ('queued','running','done')
               AND created_at > ?""", (account, since))
     return parse(r["t"]) if r and r["t"] else None
+
+
 def mark_url_commented(post_url, account, job_id=None) -> bool:
-    """Atomic: True nếu acc này 'chiếm' URL thành công, False nếu acc khác đã chiếm trước.
-    Dùng UNIQUE(post_url) + INSERT OR IGNORE → 2 acc chạy cùng lúc chỉ 1 acc thắng."""
     with _lock:
         cur = _c().execute(
             "INSERT OR IGNORE INTO commented_urls(post_url, account, job_id, commented_at) VALUES(?,?,?,?)",
@@ -654,12 +689,10 @@ def mark_url_commented(post_url, account, job_id=None) -> bool:
 
 
 def update_commented_url_job(post_url, job_id):
-    """Cập nhật job_id sau khi create_job thành công."""
     x("UPDATE commented_urls SET job_id=? WHERE post_url=?", (job_id, post_url))
 
 
 def unmark_url(post_url):
-    """Rollback mark nếu create_job thất bại (tránh URL bị 'chiếm' vô ích)."""
     x("DELETE FROM commented_urls WHERE post_url=?", (post_url,))
 
 

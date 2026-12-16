@@ -1,6 +1,4 @@
 """Cửa sổ chính. Luồng UI chỉ đọc DB và gửi tác vụ sang core; không bao giờ chờ core (không treo giao diện)."""
-from .keywords import KeywordsView
-from .watchers import WatchersView
 import queue
 import sys
 import threading
@@ -15,8 +13,10 @@ from .accounts import AccountsView
 from .common import AsyncRunner, apply_theme, set_icon
 from .compose import ComposeView
 from .jobs import JobsView
+from .keywords import KeywordsView
 from .log import LogView
 from .tray import Tray
+from .watchers import WatchersView
 
 PHASE_TEXT = {
     "starting": "Đang khởi động…", "update_check": "Đang kiểm tra bản cập nhật…",
@@ -43,12 +43,16 @@ class MainWindow:
         self._closing = False
         self._tray_hint_shown = False
         self._flash_job = None
-        self.labels: dict[str, str] = {}  # mã acc → tên hiển thị
+        self.labels: dict[str, str] = {}
+        self.current_account: str | None = None   # acc đang được chọn → filter toàn bộ tab
 
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind_all("<F5>", lambda _e: self.refresh_soon())
         runtime.on_exit_request = lambda: self.call_in_ui(self.quit, False)
+
+        # Log filter callback (khi user bật/tắt checkbox trong tab Nhật ký)
+        self.log.set_on_filter_change(self.on_log_filter_changed)
 
         self.tray = Tray(on_show=lambda: self.call_in_ui(self.show),
                          on_open_dir=lambda: winutil.open_path(config.DATA_DIR),
@@ -92,9 +96,25 @@ class MainWindow:
         paned.add(self.accounts, weight=2)
         paned.add(self.compose, weight=1)
         paned.add(nb, weight=3)
+
+    # ------------------------------------------------------------ acc selection
+    def on_account_selected(self, acc: str | None):
+        if acc == self.current_account:
+            return
+        self.current_account = acc
+        # Reset log để load lại từ đầu cho acc mới
+        self._last_event = 0
+        self.log.clear()
+        self.refresh_soon()
+
+    def on_log_filter_changed(self):
+        """User bật/tắt checkbox 'Chỉ hiện acc đang chọn' → clear log và load lại."""
+        self._last_event = 0
+        self.log.clear()
+        self.refresh_soon()
+
     # ------------------------------------------------------------ vòng lặp UI
     def call_in_ui(self, fn, *args):
-        """Gọi được từ luồng bất kỳ (tray, core)."""
         self._calls.put((fn, args))
 
     def _pump(self):
@@ -116,7 +136,8 @@ class MainWindow:
         try:
             if not self.labels:
                 self.labels = self.svc.labels()
-            rows = self.svc.events_since(self._last_event)
+            log_acc = self.current_account if self.log.filter_by_account() else None
+            rows = self.svc.events_since(self._last_event, account=log_acc)
             if rows:
                 self._last_event = rows[-1]["id"]
                 self.log.append(rows)
@@ -135,9 +156,10 @@ class MainWindow:
         self.labels = {a["account"]: a["label"] for a in accs}
         self.accounts.refresh(accs)
         self.compose.refresh(accs)
-        self.jobs.refresh(self.svc.jobs(), self.labels)
-        self.keywords.refresh()
-        self.watchers.refresh()
+        acc_filter = self.current_account
+        self.jobs.refresh(self.svc.jobs(account=acc_filter), self.labels)
+        self.keywords.refresh(account=acc_filter)
+        self.watchers.refresh(account=acc_filter)
         self._update_status()
         self._refresh_due = False
         self._last_refresh = time.monotonic()

@@ -26,7 +26,7 @@ class AccountsView(ttk.LabelFrame):
         self.tree.tag_configure("err", foreground=COLORS["err"], background=COLORS["blocked_bg"])
 
         bar = ttk.Frame(self)
-        bar.pack(side="bottom", fill="x", pady=(6, 0))  # pack trước bảng để không bị đẩy khuất khi thiếu chỗ
+        bar.pack(side="bottom", fill="x", pady=(6, 0))
         self.tree.container.pack(fill="both", expand=True)
         self.buttons = {}
         for key, text in ACTIONS:
@@ -37,10 +37,16 @@ class AccountsView(ttk.LabelFrame):
         self.menu = tk.Menu(self, tearoff=False)
         for key, text in ACTIONS:
             self.menu.add_command(label=text, command=lambda k=key: self.action(k))
-        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_buttons())
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Double-1>", lambda _e: self.action("settings"))
         self.tree.bind("<Button-3>", self._popup)
         self._update_buttons()
+
+    # ------------------------------------------------------------ selection
+    def _on_select(self, _e=None):
+        self._update_buttons()
+        a = self.selected()
+        self.app.on_account_selected(a["account"] if a else None)
 
     # ------------------------------------------------------------ dữ liệu
     def refresh(self, accs: list[dict]):
@@ -62,8 +68,12 @@ class AccountsView(ttk.LabelFrame):
                 if a["paused"]:
                     status = "⏸ Tạm dừng · " + status + (" (đang chạy nốt, chờ chút)" if a["busy"] else "")
             tag = "err" if a["blocked"] else ("ok" if a["status"] == "healthy" and not a["paused"] else "warn")
-            out.append((a["account"], (a["label"], status,f"{a['today_comments']}/{a['daily_limit']}",ago(a["last_checked"])), (tag,)))
+            out.append((a["account"], (a["label"], status, f"{a['today_comments']}/{a['daily_limit']}",
+                                       ago(a["last_checked"])), (tag,)))
         sync_tree(self.tree, out)
+        # Đảm bảo luôn có 1 acc được chọn (default = acc đầu tiên khi mở app / sau khi acc bị xóa)
+        if accs and not self.tree.selection():
+            self.tree.selection_set(accs[0]["account"])
         self._update_buttons()
 
     def selected(self) -> dict | None:

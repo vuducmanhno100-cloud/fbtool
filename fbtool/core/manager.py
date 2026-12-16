@@ -61,9 +61,28 @@ def is_network_error(exc) -> bool:
         return any(s in m for s in ("net::ERR", "NS_ERROR", "NS_BINDING", "Connection"))
     return False
 def match_keyword(text: str, rules: list[dict]) -> dict | None:
-    """Trả về rule priority cao nhất (bằng priority thì keyword dài thắng)."""
+    """Keyword = các từ đơn cách nhau bằng space (split() gộp space liên tiếp).
+    Match khi:
+      - Keyword >= 4 từ: bài phải chứa >= 4 từ trong keyword.
+      - Keyword < 4 từ: bài phải chứa TẤT CẢ từ trong keyword.
+    So khớp substring (không cần liền kề, không cần đúng thứ tự, không phân biệt hoa/thường).
+    Trả về rule priority cao nhất (bằng priority thì keyword dài hơn thắng)."""
     norm = fb.normalize(text)
-    matches = [r for r in rules if r["keyword"].lower() in norm]
+    if not norm:
+        return None
+    matches = []
+    for r in rules:
+        kw = (r["keyword"] or "").strip()
+        if not kw:
+            continue
+        words = kw.split()
+        if not words:
+            continue
+        n = len(words)
+        matched = sum(1 for w in words if w.lower() in norm)
+        threshold = min(4, n)
+        if matched >= threshold:
+            matches.append(r)
     if not matches:
         return None
     return max(matches, key=lambda r: (r["priority"], len(r["keyword"])))
@@ -540,7 +559,7 @@ class Manager:
         Tab newfeed được giữ lại giữa các lần quét (rt.feed_page) để không tải lại từ đầu feed và
         không đóng trình duyệt sau mỗi lần quét."""
         acc = rt.acc
-        rules = db.list_keywords(only_enabled=True)
+        rules = db.list_keywords(only_enabled=True, account=acc)
         if not rules:
             # Chưa có từ khóa nào thì không cần giữ trình duyệt mở chỉ để cuộn newfeed.
             # Không giữ page_lock lúc chờ để job thủ công không bị chặn.
@@ -920,7 +939,7 @@ class Manager:
                 step_pause=config.get("GROUP_SCAN_STEP_PAUSE_SECONDS"),
             )
 
-            rules = db.list_keywords(only_enabled=True)
+            rules = db.list_keywords(only_enabled=True, account=acc)
             interval_lo, interval_hi = config.get("AUTO_COMMENT_INTERVAL_RANGE")
             limit_acc = config.get("AUTO_COMMENT_MAX_PER_ACCOUNT_PER_DAY")
             limit_grp = config.get("AUTO_COMMENT_MAX_PER_GROUP_PER_DAY") or 0

@@ -95,9 +95,8 @@ class Service:
         return out
 
     @staticmethod
-    def jobs(limit=200) -> list[dict]:
-        return db.list_jobs(limit)
-
+    def jobs(limit=200, account=None) -> list[dict]:
+        return db.list_jobs(limit, account=account)
     @staticmethod
     def job(job_id) -> dict | None:
         return db.get_job(job_id)
@@ -107,8 +106,10 @@ class Service:
         return db.comment_checks(job_id)
 
     @staticmethod
-    def events_since(last_id: int) -> list[dict]:
-        return db.events_since(last_id) if last_id else db.recent_events(300)
+    def events_since(last_id: int, account=None) -> list[dict]:
+        if last_id:
+            return db.events_since(last_id, account=account)
+        return db.recent_events(300, account=account)
 
     @staticmethod
     def health_history(acc, limit=100):
@@ -300,10 +301,10 @@ class Service:
     # ══════════════════════════════════════════════════════════════
 
     @staticmethod
-    def keywords() -> list[dict]:
-        return db.list_keywords()
+    def keywords(account=None) -> list[dict]:
+        return db.list_keywords(account=account)
 
-    async def save_keyword(self, kid, keyword, comment_text, priority=0, enabled=True):
+    async def save_keyword(self, kid, keyword, comment_text, priority=0, enabled=True, account=None):
         keyword, comment_text = (keyword or "").strip(), (comment_text or "").strip()
         if not keyword or not comment_text:
             raise ServiceError("Từ khóa và comment không được trống", code="invalid")
@@ -317,17 +318,20 @@ class Service:
             db.update_keyword(kid, keyword=keyword, comment_text=comment_text,
                               priority=priority, enabled=bool(enabled))
         else:
-            kid = db.create_keyword(keyword, comment_text, priority, bool(enabled))
-        ev.info("auto", f"lưu keyword '{keyword[:40]}'")
+            if not account:
+                raise ServiceError("Thiếu tài khoản để gán từ khóa", code="invalid")
+            self._require_acc(account)
+            kid = db.create_keyword(account, keyword, comment_text, priority, bool(enabled))
+        ev.info("auto", f"lưu keyword '{keyword[:40]}'", account=account)
         return kid
 
     async def delete_keyword(self, kid):
         db.delete_keyword(kid)
 
     @staticmethod
-    def watchers() -> list[dict]:
-        return db.list_watchers()
-
+    def watchers(account=None) -> list[dict]:
+        return db.list_watchers(account=account)
+    
     async def save_watcher(self, wid, group_url, account, interval_minutes=30,
                            max_scrolls=5, enabled=True):
         self._require_acc(account)

@@ -1,4 +1,7 @@
-"""Bảng từ khóa → comment, sửa trực tiếp trên bảng (inline edit)."""
+"""Bảng từ khóa → comment (per-account), sửa trực tiếp trên bảng (inline edit).
+
+Keyword = các từ đơn cách nhau bằng space. VD "thất lạc mèo trắng nhà".
+Match: keyword >= 4 từ → bài phải chứa >= 4 từ; < 4 từ → bài phải chứa TẤT CẢ."""
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -9,12 +12,14 @@ class KeywordsView(ttk.Frame):
         self.app, self.svc = app, app.svc
         self.rows: list[dict] = []
         self._editing = False
+        self._account: str | None = None
 
         bar = ttk.Frame(self)
         bar.pack(fill="x", pady=(0, 6))
         self.add_btn = ttk.Button(bar, text="+ Thêm từ khóa", command=self.add_row)
         self.add_btn.pack(side="left")
-        ttk.Label(bar, text="Nhấp đúp vào ô để sửa. Enter để lưu, Esc để hủy.",
+        ttk.Label(bar, text="Nhập các từ cách nhau bằng dấu cách. VD: thất lạc mèo trắng nhà "
+                            "(≥ 4 từ match, hoặc tất cả nếu < 4 từ).",
                   style="Muted.TLabel").pack(side="left", padx=10)
 
         self.tree = ttk.Treeview(
@@ -41,14 +46,15 @@ class KeywordsView(ttk.Frame):
         self._edit_col = None
 
     # ------------------------------------------------------------ dữ liệu
-    def refresh(self):
-        # Vòng làm mới của MainWindow chạy ~2 giây/lần. Nếu đang sửa trực tiếp mà xóa/insert lại
-        # Treeview thì dòng đang nhập (nhất là dòng "new_N" chưa lưu) biến mất => không thêm được từ khóa.
+    def refresh(self, account: str | None = None):
+        # Đổi acc khi đang sửa dở → hủy edit (tránh lưu nhầm vào acc mới).
+        if account != self._account and self._editing:
+            self._cancel_edit()
+        self._account = account
         if self._editing:
             return
-        self.rows = self.svc.keywords()
+        self.rows = self.svc.keywords(account=account)
         wanted = {str(k["id"]) for k in self.rows}
-        # Xóa row đã lưu không còn trong DB, nhưng giữ các row "new_N" người dùng đang nhập dở.
         for iid in self.tree.get_children():
             if not iid.startswith("new_") and iid not in wanted:
                 self.tree.delete(iid)
@@ -71,7 +77,7 @@ class KeywordsView(ttk.Frame):
         try:
             return int(sel[0])
         except ValueError:
-            return None  # row "new_N" chưa lưu → không phải id hợp lệ
+            return None
 
     # ------------------------------------------------------------ inline edit
     def _on_double_click(self, event):
@@ -87,7 +93,6 @@ class KeywordsView(ttk.Frame):
     def _start_edit(self, iid, col_name):
         if col_name not in ("keyword", "comment", "priority"):
             return
-        # row có thể đang off-screen → bbox() rỗng → đưa vào view trước
         self.tree.see(iid)
         self.tree.update_idletasks()
         bbox = self.tree.bbox(iid, col_name)
@@ -109,7 +114,6 @@ class KeywordsView(ttk.Frame):
         self._entry.bind("<FocusOut>", lambda _e: self._commit_edit())
 
     def _destroy_entry(self):
-        """Chỉ dọn widget Entry — không đụng row trong tree."""
         self._editing = False
         self._edit_iid = self._edit_col = None
         if self._entry:
@@ -117,7 +121,6 @@ class KeywordsView(ttk.Frame):
             self._entry = None
 
     def _cancel_edit(self):
-        """Esc: dọn Entry; nếu là row mới (chưa lưu) thì xóa luôn row."""
         iid = self._edit_iid
         self._destroy_entry()
         if iid and iid.startswith("new_") and self.tree.exists(iid):
@@ -132,7 +135,6 @@ class KeywordsView(ttk.Frame):
         if not self.tree.exists(iid):
             return
 
-        # ── NEW ROW (iid = "new_N") ──
         if iid.startswith("new_"):
             vals = self.tree.item(iid, "values")
             keyword = (vals[0] or "").strip()
@@ -145,7 +147,6 @@ class KeywordsView(ttk.Frame):
             elif col == "priority":
                 pri = new
             if not keyword or not comment:
-                # thiếu field → lưu lại giá trị vào tree, chờ user sửa cột còn lại
                 self.tree.item(iid, values=(keyword, comment, pri, "✓"))
                 return
             try:
@@ -156,19 +157,19 @@ class KeywordsView(ttk.Frame):
             def saved(_r, row_iid=iid):
                 if self.tree.exists(row_iid):
                     self.tree.delete(row_iid)
-                self.refresh()
+                self.refresh(account=self._account)
 
+            account = self._account or self.app.current_account
             self.app.runner.run(
-                self.svc.save_keyword(None, keyword, comment, pri_int, True),
+                self.svc.save_keyword(None, keyword, comment, pri_int, True, account=account),
                 saved,
             )
             return
 
-        # ── EDIT EXISTING ──
         try:
             kid = int(iid)
         except ValueError:
-            return  # không phải id hợp lệ, bỏ qua
+            return
         row = next((k for k in self.rows if k["id"] == kid), None)
         if not row:
             return
@@ -178,7 +179,7 @@ class KeywordsView(ttk.Frame):
                 self.app.runner.run(
                     self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
                                           priority=val, enabled=bool(row["enabled"])),
-                    lambda _r: self.refresh(),
+                    lambda _r: self.refresh(account=self._account),
                 )
             elif col in ("keyword", "comment"):
                 self.app.runner.run(
@@ -186,7 +187,7 @@ class KeywordsView(ttk.Frame):
                                           new if col == "keyword" else row["keyword"],
                                           new if col == "comment" else row["comment_text"],
                                           priority=row["priority"], enabled=bool(row["enabled"])),
-                    lambda _r: self.refresh(),
+                    lambda _r: self.refresh(account=self._account),
                 )
         except ValueError:
             messagebox.showwarning("Ưu tiên", "Ưu tiên phải là số nguyên.", parent=self)
@@ -196,7 +197,6 @@ class KeywordsView(ttk.Frame):
         self._start_new_row()
 
     def _start_new_row(self):
-        # tìm iid "new_N" chưa tồn tại (tránh trùng khi user mở nhiều row chưa lưu)
         n = len(self.tree.get_children())
         while self.tree.exists(f"new_{n}"):
             n += 1
@@ -221,7 +221,7 @@ class KeywordsView(ttk.Frame):
         self.app.runner.run(
             self.svc.save_keyword(kid, row["keyword"], row["comment_text"],
                                   priority=row["priority"], enabled=not row["enabled"]),
-            lambda _r: self.refresh(),
+            lambda _r: self.refresh(account=self._account),
         )
 
     def _delete_selected(self):
@@ -230,7 +230,8 @@ class KeywordsView(ttk.Frame):
             return
         if not messagebox.askyesno("Xóa từ khóa", "Xóa từ khóa này?", parent=self):
             return
-        self.app.runner.run(self.svc.delete_keyword(kid), lambda _r: self.refresh())
+        self.app.runner.run(self.svc.delete_keyword(kid),
+                            lambda _r: self.refresh(account=self._account))
 
     def _popup(self, e):
         iid = self.tree.identify_row(e.y)
@@ -239,7 +240,6 @@ class KeywordsView(ttk.Frame):
         if self._editing:
             self._cancel_edit()
         self.tree.selection_set(iid)
-        # rebuild menu theo context (new_ row không có Sửa/Bật/Xóa hợp lệ)
         self.menu.delete(0, "end")
         if iid.startswith("new_"):
             self.menu.add_command(label="Hủy dòng này", command=lambda: self.tree.delete(iid))

@@ -1,4 +1,4 @@
-"""Nhật ký sự kiện (đọc tăng dần từ bảng events)."""
+"""Nhật ký sự kiện (đọc tăng dần từ bảng events) + checkbox filter theo acc."""
 import tkinter as tk
 from tkinter import ttk
 
@@ -12,9 +12,21 @@ class LogView(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, padding=6)
         self.app = app
-        self.text = tk.Text(self, wrap="word", state="disabled", relief="flat", height=10,
+        self._filter_cb = None
+
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=(0, 4))
+        self.filter_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Chỉ hiện acc đang chọn", variable=self.filter_var,
+                        command=self._on_filter_change).pack(side="left")
+        self._hint = ttk.Label(bar, text="(bỏ chọn để xem tất cả acc)", style="Muted.TLabel")
+        self._hint.pack(side="left", padx=8)
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(body, wrap="word", state="disabled", relief="flat", height=10,
                             font=("Consolas", 9) if app.is_windows else None)
-        sb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
         self.text.configure(yscrollcommand=sb.set)
         self.text.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -24,6 +36,22 @@ class LogView(ttk.Frame):
         self.text.tag_configure("shot", foreground=COLORS["link"], underline=True)
         self.text.tag_bind("shot", "<Enter>", lambda _e: self.text.configure(cursor="hand2"))
         self.text.tag_bind("shot", "<Leave>", lambda _e: self.text.configure(cursor=""))
+        self._n = 0
+
+    def set_on_filter_change(self, cb):
+        self._filter_cb = cb
+
+    def filter_by_account(self) -> bool:
+        return self.filter_var.get()
+
+    def _on_filter_change(self):
+        if self._filter_cb:
+            self._filter_cb()
+
+    def clear(self):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.configure(state="disabled")
         self._n = 0
 
     def append(self, rows: list[dict]):
