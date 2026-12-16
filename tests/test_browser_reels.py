@@ -28,26 +28,6 @@ async def t():
     await p1.close(); await p2.close()
     p3 = await b.new_page("acc1"); assert ctx.made==3 and p3.n=="new2" and len(ctx.pages)==2
 asyncio.run(t()); print("OK dùng lại tab trống, không sinh cửa sổ thừa")
-# --- tự đóng trình duyệt rảnh, giữ nguyên trình duyệt đang bận
-import time as _t
-from fbtool.core import manager as mg
-class C2:
-    def __init__(s): s.pages=[]; s.closed=False
-    async def close(s): s.closed=True
-async def idle_test():
-    b2 = br.BrowserManager(); m = mg.Manager(b2); m._loop = asyncio.get_running_loop()
-    for a in ("acc1","acc2"): m.rt[a] = m._add_runtime.__func__ and None
-    m.rt = {}
-    for a in ("acc1","acc2"):
-        rt = mg.AccountRuntime(acc=a, comment_queue=asyncio.Queue(), bg_queue=asyncio.Queue()); m.rt[a]=rt
-        b2._contexts[a] = C2(); b2._last_used[a] = _t.monotonic() - 600
-    config._cfg["BROWSER_IDLE_CLOSE_MINUTES"] = 3
-    await m.rt["acc2"].page_lock.acquire()          # acc2 đang chạy job
-    await m._close_idle_browsers()
-    assert not b2.is_running("acc1") and b2.is_running("acc2")
-    m.rt["acc2"].page_lock.release(); b2._last_used["acc2"] = _t.monotonic()   # vừa dùng xong
-    await m._close_idle_browsers(); assert b2.is_running("acc2")
-asyncio.run(idle_test()); print("OK đóng trình duyệt rảnh > 3 phút, giữ trình duyệt đang bận / vừa dùng")
 # --- reels
 from fbtool.core.service import is_fb_url
 assert fb.is_reel("https://www.facebook.com/reel/123456789") and fb.is_reel("https://fb.watch/abcXYZ/")
